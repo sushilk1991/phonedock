@@ -982,6 +982,66 @@ test('a batch observation shown in full after its baseline moved keeps the stage
   } finally { await s.close(); }
 });
 
+test('a standalone observation commits when it replies: a batch that finishes meanwhile never leaves its tree bound (#7)', async () => {
+  for (const kind of ['tap observe=both', 'wait_for visible + image'] as const) {
+    const { st, fake, arm } = stagingFake(tree('snap-start', SAVE));
+    const s = await connect(fake);
+    try {
+      st.current = tree('batch-delete', DELETE);
+      const shotA = arm('shot');
+      const a = s.call('batch', { steps: [{ tool: 'tap', args: { x: 1, y: 1, observe: 'both', settle_ms: 0 } }] });
+      await shotA.isPaused;                            // A has rendered Delete, not delivered yet
+      st.current = tree('standalone-save', SAVE);
+      const shotB = arm('shot');
+      const b = kind === 'tap observe=both'
+        ? s.call('tap', { x: 2, y: 2, observe: 'both', settle_ms: 0 })
+        : s.call('wait_for', { until: 'visible', text: 'Save', observe: 'image' });
+      await shotB.isPaused;                            // B has its binding, not delivered yet
+      shotA.release();
+      assert.match((await a).text, /e8 Button "Delete"/);
+      shotB.release();
+      const rb = await b;
+      assert.equal(rb.isError, false, rb.text);
+      await s.call('tap', { ref: 'e8' });
+      assert.equal(st.tapRefs.at(-1), kind === 'tap observe=both' ? 'standalone-save' : 'snap-wait', `${kind}: B replied last`);
+    } finally { await s.close(); }
+  }
+});
+
+test('a cancelled standalone observation publishes nothing (#7)', async () => {
+  const { st, fake, arm } = stagingFake(tree('snap-save', SAVE));
+  const s = await connect(fake);
+  try {
+    await s.call('get_ui');
+    st.current = tree('snap-delete', DELETE);
+    const shot = arm('shot');
+    const ac = new AbortController();
+    const p = s.client.callTool({ name: 'tap', arguments: { x: 1, y: 1, observe: 'both', settle_ms: 0 } }, undefined, { signal: ac.signal }).then(() => 'replied', () => 'aborted');
+    await shot.isPaused;
+    ac.abort();
+    await settle();
+    shot.release();
+    assert.equal(await p, 'aborted');
+    await settle();
+    await s.call('tap', { ref: 'e8' });
+    assert.equal(st.tapRefs.at(-1), 'snap-save');
+  } finally { await s.close(); }
+});
+
+test('wait_for(visible) rebinds refs without a tree, so the next observation is shown in full, not "unchanged"', async () => {
+  const { st, fake } = stagingFake(tree('snap-save', SAVE));
+  const s = await connect(fake);
+  try {
+    await s.call('get_ui');
+    await s.call('wait_for', { until: 'visible', text: 'Delete' });
+    st.current = tree('snap-save2', SAVE);
+    const look = await s.call('tap', { x: 1, y: 1, observe: 'ui', settle_ms: 0 });
+    assert.doesNotMatch(look.text, /Screen unchanged/);
+    assert.match(look.text, /e8 Button "Save"/);
+    assert.match((await s.call('get_ui', { diff: true })).text, /\(unchanged\)/, 'the diff baseline is that full look');
+  } finally { await s.close(); }
+});
+
 test('MCP list_runs and get_run support summary, public-safe md, and json formats', async () => {
   const rec: import('../sdk/client.ts').RunRecord = {
     schemaVersion: 1,

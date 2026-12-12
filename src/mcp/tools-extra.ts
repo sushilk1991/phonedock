@@ -122,7 +122,10 @@ export function registerExtraTools(k: ToolKit): void {
     if (a.until !== 'idle' && !a.text && !a.element_id && !a.element_type) throw new Error(`until="${a.until}" needs text, element_id or element_type`);
     const r = await c.waitFor(d.id, { until: a.until, text: a.text, id: a.element_id, type: a.element_type, match: a.match, timeoutMs: a.timeout_ms ?? 10_000, intervalMs: a.interval_ms, stableMs: a.stable_ms });
     if (a.until === 'visible') {
-      writeObs(k.ctx, d.id, { snapshot: r.snapshotId || undefined, delivered: true });
+      // Refs now resolve against the wait's snapshot, which the agent saw only as this match, not as a tree: the old
+      // hash and outline no longer describe what refs point at, so the next observation is shown in full (no
+      // "unchanged" or diff against the pre-wait screen).
+      writeObs(k.ctx, d.id, { snapshot: r.snapshotId || undefined, delivered: true, hash: undefined, outline: undefined });
       k.spaceOf(d, r.screen);
     }
     const sc = await imgScale(d);

@@ -27,7 +27,7 @@ import { notesHint, registerNotesTools } from './tools-notes.ts';
 import { registerTraceTools } from './tools-trace.ts';
 import { registerProxyTools } from './tools-proxy.ts';
 import { registerPasscodeTools } from './tools-passcode.ts';
-import { formatUiObservation, humanNeeded, readObs, resolveObserve, writeObs, type FormatUiResult, type ObserveMode } from './ui-format.ts';
+import { commitObs, formatUiObservation, humanNeeded, readObs, resolveObserve, runStaged, writeObs, type FormatUiResult, type ObsStage, type ObsSwap, type ObserveMode } from './ui-format.ts';
 export { humanNeeded };
 
 const VERSION = '0.10.0';
@@ -391,6 +391,17 @@ export function createMcpServer(ctx: McpContext): McpServer {
     return { ...r, content: [...(r.content ?? []), text([...new Set(notes)].join('\n') + '.')] };
   }
 
+  /** A call acts on one device, so each swap (a suppressed/diffed rendering whose baseline moved: see commitObs)
+   *  replaces the one content block that reads exactly its shown text. */
+  function withSwaps(r: ToolResult, swaps: ObsSwap[]): ToolResult {
+    let content = r.content;
+    for (const { from, to } of swaps) {
+      const i = content.findIndex((x) => x.type === 'text' && (x as { text: string }).text === from);
+      if (i >= 0) content = content.map((x, j) => (j === i ? text(to) : x));
+    }
+    return content === r.content ? r : { ...r, content };
+  }
+
   /** Every registered handler by name (used by `batch` to dispatch steps). Args are validated like a real call. */
   const handlers = new Map<string, ToolFn>();
   function tool<S extends z.ZodRawShape>(name: string, description: string, shape: S, fn: (args: z.infer<z.ZodObject<S>>, extra?: ToolExtra) => Promise<ToolResult>): void {
@@ -406,7 +417,19 @@ export function createMcpServer(ctx: McpContext): McpServer {
     server.registerTool(name, { title: meta.title, description, inputSchema: shape, annotations: meta }, (async (args: z.infer<z.ZodObject<S>>, extra: ToolExtra) => {
       const notes: string[] = [];
       let r: ToolResult;
-      try { r = await wakeScope.run(notes, () => fn(args, extra)); } catch (e) { r = errorResult(e); }
+      // batch stages and commits its own steps. Every other call stages what it observes too, and commits it only
+      // when its reply is ready: a ref must never resolve against a tree this call is still capturing (or never
+      // returns), and a batch that finishes meanwhile must not leave its tree bound over the one this call shows (#7).
+      if (name === 'batch') {
+        try { r = await wakeScope.run(notes, () => fn(args, extra)); } catch (e) { r = errorResult(e); }
+        return withWakeNotes(r, notes);
+      }
+      const stage: ObsStage = new Map();
+      try {
+        r = await wakeScope.run(notes, () => runStaged(stage, () => fn(args, extra)));
+        // A cancelled call's reply is discarded by the MCP SDK; a thrown one shows no observation: commit neither.
+        if (!extra?.signal?.aborted) r = withSwaps(r, commitObs(ctx, stage));
+      } catch (e) { r = errorResult(e); }
       return withWakeNotes(r, notes);
     }) as never);
   }
