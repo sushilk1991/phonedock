@@ -275,6 +275,9 @@ const BUILD_PARTITIONS = [
   'system_dlkm', 'vendor_dlkm', 'odm_dlkm', 'bootimage',
 ] as const;
 
+/** Fabricated RRO that gives Settings › About phone a real phone's title (it is com.android.shell:<name> once made). */
+export const ABOUT_OVERLAY_NAME = 'PhoneDockAboutPhone';
+
 /** Emulator-only non-essential system packages safe to uninstall for user 0 (`packages.suspicious`).
  *  Note: `com.android.emulator.radio.config` and `com.google.android.connectivity.resources.goldfish.overlay`
  *  are intentionally preserved so RIL/SIM and Wi-Fi connectivity keep working cleanly. */
@@ -484,6 +487,16 @@ export function renderBootCompletedScript(
       'cmd overlay enable com.android.internal.display.cutout.emulation.hole 2>/dev/null || true',
     );
   }
+
+  // The emulator image's Settings is built with its product="emulator" strings, so Settings › About phone is titled
+  // "About emulated device" (string/about_settings; there is no "About phone" in that APK, and its only stock RRO
+  // leaves the string alone). A fabricated overlay (root only, hence here) gives it a real phone's title (#12).
+  lines.push(
+    '',
+    '# Settings › About phone title (the image ships "About emulated device")',
+    `cmd overlay fabricate --target com.android.settings --name ${ABOUT_OVERLAY_NAME} com.android.settings:string/about_settings 0x03 'About phone' 2>/dev/null || true`,
+    `cmd overlay enable --user 0 com.android.shell:${ABOUT_OVERLAY_NAME} 2>/dev/null || true`,
+  );
 
   if (opts.hideEmulatorPackages !== false) {
     lines.push('', '# Uninstall non-essential emulator-only packages for user 0');

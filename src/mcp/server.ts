@@ -27,7 +27,7 @@ import { notesHint, registerNotesTools } from './tools-notes.ts';
 import { registerTraceTools } from './tools-trace.ts';
 import { registerProxyTools } from './tools-proxy.ts';
 import { registerPasscodeTools } from './tools-passcode.ts';
-import { formatUiObservation, humanNeeded, noteBatchDeviceWrite, resolveObserve, type FormatUiResult, type ObserveMode } from './ui-format.ts';
+import { OBS_FINALIZE, commitObs, formatUiObservation, humanNeeded, readObs, resolveObserve, runStaged, writeObs, type FormatUiResult, type ObsStage, type ObsSwap, type ObserveMode } from './ui-format.ts';
 export { humanNeeded };
 
 const VERSION = '0.10.0';
@@ -37,7 +37,7 @@ const RUNTIME_TOOLS = new Set(['list_devices', 'acquire_device', 'release_device
   'batch', 'launch_app', 'open_url', 'request_human', 'handle_alert', 'clipboard', 'get_request_result', 'audit_ui', 'device_environment']);
 
 type Content = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
-interface ToolResult { content: Content[]; isError?: boolean; [k: string]: unknown }
+interface ToolResult { content: Content[]; isError?: boolean; [OBS_FINALIZE]?: () => ToolResult; [k: string]: unknown }
 
 interface ScaleInfo { scale: number; imageWidth: number; imageHeight: number; deviceWidth: number; deviceHeight: number; maxSize: number }
 /** The MCP request context handed to tool handlers (progress token, cancellation, notifications). */
@@ -281,7 +281,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
   async function toDevice(d: Device, x: number, y: number, space?: 'image' | 'device'): Promise<[number, number]> {
     if (space === 'device') return [Math.round(x), Math.round(y)];
     const s = await scaleFor(d);
-    const off = ctx.offSpace?.get(d.id);
+    const off = readObs(ctx, d.id).offSpace;
     if (off) pendingNote.set(d.id, `Note: x/y are in the standard ${s.imageWidth}x${s.imageHeight} space, but your last screenshot of ${d.name} was ${off.width}x${off.height}. If you read (${Math.round(x)},${Math.round(y)}) off that smaller image, this went to the wrong place: use (${Math.round(x * off.factor)},${Math.round(y * off.factor)}) instead.`);
     else if (d.screen?.width && d.screen.height && s.deviceWidth && (d.screen.width > d.screen.height) !== (s.deviceWidth > s.deviceHeight)) {
       // the (cached) device list says the screen turned: ask the device itself before warning
@@ -297,16 +297,14 @@ export function createMcpServer(ctx: McpContext): McpServer {
     const ms = maxSize ?? DEFAULT_MAX_SIZE;
     const r = await c.screenshot(d.id, { format, maxSize: ms, quality: quality ?? (format === 'jpeg' ? 70 : undefined) });
     const std = spaceOf(d, { width: r.deviceWidth, height: r.deviceHeight }) ?? standardSpace(r.deviceWidth, r.deviceHeight);
-    noteBatchDeviceWrite(ctx, d.id);
-    ctx.offSpace ??= new Map();
     const same = Math.abs(r.imageWidth - std.imageWidth) <= 1 && Math.abs(r.imageHeight - std.imageHeight) <= 1;
     let line: string;
     if (same) {
-      ctx.offSpace.delete(d.id);
+      writeObs(ctx, d.id, { offSpace: undefined });
       line = `Image ${r.imageWidth}x${r.imageHeight} of ${d.name}; device ${r.deviceWidth}x${r.deviceHeight} (scale ${+std.scale.toFixed(4)}). Coordinates you pass to tap/swipe/long_press are pixels of this image (the standard space, the same as get_ui @(x,y)).`;
     } else {
       const factor = +(std.imageWidth / r.imageWidth).toFixed(4);
-      ctx.offSpace.set(d.id, { width: r.imageWidth, height: r.imageHeight, factor });
+      writeObs(ctx, d.id, { offSpace: { width: r.imageWidth, height: r.imageHeight, factor } });
       line = `Image ${r.imageWidth}x${r.imageHeight} of ${d.name} (device ${r.deviceWidth}x${r.deviceHeight}). Coordinates are NOT this image's pixels: tap/swipe/long_press use the standard ${std.imageWidth}x${std.imageHeight} space (the default screenshot size, the same as get_ui @(x,y)). To tap something you see in this image, multiply its x and y by ${factor} (or pass coordinate_space="device" with x and y multiplied by ${+(r.deviceWidth / r.imageWidth).toFixed(4)}).`;
     }
     return [{ type: 'image', data: r.data.toString('base64'), mimeType: r.mime }, text(line)];
@@ -393,6 +391,17 @@ export function createMcpServer(ctx: McpContext): McpServer {
     return { ...r, content: [...(r.content ?? []), text([...new Set(notes)].join('\n') + '.')] };
   }
 
+  /** A call acts on one device, so each swap (a suppressed/diffed rendering whose baseline moved: see commitObs)
+   *  replaces the one content block that reads exactly its shown text. */
+  function withSwaps(r: ToolResult, swaps: ObsSwap[]): ToolResult {
+    let content = r.content;
+    for (const { from, to } of swaps) {
+      const i = content.findIndex((x) => x.type === 'text' && (x as { text: string }).text === from);
+      if (i >= 0) content = content.map((x, j) => (j === i ? text(to) : x));
+    }
+    return content === r.content ? r : { ...r, content };
+  }
+
   /** Every registered handler by name (used by `batch` to dispatch steps). Args are validated like a real call. */
   const handlers = new Map<string, ToolFn>();
   function tool<S extends z.ZodRawShape>(name: string, description: string, shape: S, fn: (args: z.infer<z.ZodObject<S>>, extra?: ToolExtra) => Promise<ToolResult>): void {
@@ -408,7 +417,19 @@ export function createMcpServer(ctx: McpContext): McpServer {
     server.registerTool(name, { title: meta.title, description, inputSchema: shape, annotations: meta }, (async (args: z.infer<z.ZodObject<S>>, extra: ToolExtra) => {
       const notes: string[] = [];
       let r: ToolResult;
-      try { r = await wakeScope.run(notes, () => fn(args, extra)); } catch (e) { r = errorResult(e); }
+      // Every call stages what it observes and commits it only when its reply is ready: a ref must never resolve
+      // against a tree a call is still capturing (or never returns), and of two calls replying around the same time,
+      // the one replying last must be the one committed last (#7). batch stages its own steps and returns a
+      // finalizer; a standalone call is staged here. Both commit synchronously right after this one await, with no
+      // promise hop before the reply goes back to the SDK.
+      const stage: ObsStage | undefined = name === 'batch' ? undefined : new Map();
+      try {
+        r = await wakeScope.run(notes, () => (stage ? runStaged(stage, () => fn(args, extra)) : fn(args, extra)));
+        const finish = r[OBS_FINALIZE];
+        if (finish) r = finish();
+        // A cancelled call's reply is discarded by the MCP SDK; a thrown one shows no observation: commit neither.
+        else if (stage && !extra?.signal?.aborted) r = withSwaps(r, commitObs(ctx, stage));
+      } catch (e) { r = errorResult(e); }
       return withWakeNotes(r, notes);
     }) as never);
   }
@@ -746,8 +767,8 @@ export function createMcpServer(ctx: McpContext): McpServer {
       return act(d, msg, mode, a.settle_ms, 700, { report: tr?.expect, what: 'tap' }, { tree: tr?.ui, unavailable: tr?.observationUnavailable });
     }
     if (a.ref) {
-      const snapshotId = ctx.snapshots?.get(d.id);
-      if (!snapshotId && !ctx.deliveredTree?.has(d.id)) {
+      const { snapshot: snapshotId, delivered } = readObs(ctx, d.id);
+      if (!snapshotId && !delivered) {
         throw new Error(`No UI tree has been read for ${d.name} in this session: call get_ui (or an action with observe="ui") before tapping ref "${a.ref}".`);
       }
       const r = await c.tapRef(d.id, a.ref, { expect, ...uo, ...(snapshotId ? { snapshotId } : {}) }) as { expect?: ExpectReport; ui?: UiTree; observationUnavailable?: boolean; resolved?: { ref: string; x: number; y: number; coveredBy?: string; hidden?: boolean; keyboardHidden?: boolean; moved?: { from: { x: number; y: number } }; element?: { type?: string; text?: string; label?: string; id?: string } } };
