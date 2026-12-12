@@ -186,6 +186,10 @@ export function registerExtraTools(k: ToolKit): void {
     // so a cancelled batch takes no end observation and commits nothing.
     const aborted = () => Boolean(extra?.signal?.aborted);
     const endContent: Content[] = [];
+    // Which device each part of the response shows: one tool call acts on one device, so the last step's content
+    // belongs to the device(s) its stage observed, and observe_at_end's to the batch's device.
+    const stepDevices = new Set(delivered.keys());
+    let endDevice: string | undefined;
     // The end observation is delivered with the last step's output, so it reads (suppression, diff) and writes over
     // that step's stage, and both reach the session together, when the response does.
     if (!aborted()) await runStaged(delivered, async () => {
@@ -194,6 +198,7 @@ export function registerExtraTools(k: ToolKit): void {
       if (endMode === 'ui' || endMode === 'both') {
         try {
           const d = await target(a.device);
+          endDevice = d.id;
           if (endSettle > 0) await sleep(endSettle);
           try {
             const tree = await c.ui(d.id, { ocrFallback: true });
@@ -221,12 +226,17 @@ export function registerExtraTools(k: ToolKit): void {
     if (!aborted()) {
       // If another call delivered something for a device meanwhile, a suppressed/diffed observation here is shown in
       // full instead, matching the state committed with it.
+      // Each swap replaces one whole content block of its own device's part, never matching text of another device.
       const swaps = commitObs(k.ctx, delivered);
-      if (swaps.length) {
-        const swap = (cs: Content[]): Content[] => cs.map((x) => (x.type === 'text'
-          ? { ...x, text: swaps.reduce((t, [from, to]) => t.replace(from, () => to), (x as { text: string }).text) } : x));
-        if (last) { last = { ...last, content: swap(last.content) }; lines[lastLine] = lastHead + oneLine(last); }
-        endContent.splice(0, endContent.length, ...swap(endContent));
+      const swapIn = (cs: Content[], from: string, to: string): Content[] | undefined => {
+        const i = cs.findIndex((x) => x.type === 'text' && (x as { text: string }).text === from);
+        return i < 0 ? undefined : cs.map((x, j) => (j === i ? text(to) : x));
+      };
+      for (const { device, from, to } of swaps) {
+        const inStep = last && stepDevices.has(device) ? swapIn(last.content, from, to) : undefined;
+        if (inStep && last) { last = { ...last, content: inStep }; lines[lastLine] = lastHead + oneLine(last); continue; }
+        const inEnd = endDevice === device ? swapIn(endContent, from, to) : undefined;
+        if (inEnd) endContent.splice(0, endContent.length, ...inEnd);
       }
     }
     const content: Content[] = [text(`Batch: ${ran}/${a.steps.length} step(s) run, ${failed} failed, ${secs(Date.now() - t0)}.\n${lines.join('\n')}`)];

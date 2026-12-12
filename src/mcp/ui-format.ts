@@ -35,11 +35,17 @@ interface StagedDevice {
    *  diffed against it. If another call delivered something for the device before this stage commits, that text
    *  would describe a screen relative to one the session no longer holds, so the commit swaps in `fullText` and
    *  publishes `fullPatch` (outline, hash and binding of that full rendering), then whatever the stage wrote after. */
-  dependent?: {
-    base: { hash: string; outline?: { lines: string[] } };
-    text: string; fullText: string; fullPatch: Partial<DeviceObs>; later: Partial<DeviceObs>;
-  };
+  dependent?: { base: Baseline; text: string; fullText: string; fullPatch: Partial<DeviceObs>; later: Partial<DeviceObs> };
 }
+/** What the agent was last given for a device, as the session holds it: the suppression hash, the diff outline and
+ *  the ref binding. A suppressed or diffed rendering is only true against exactly this; any change to it (a get_ui,
+ *  or a wait_for(visible) that rebinds refs without touching the hash or outline) means it no longer is. */
+interface Baseline { hash: string; outline?: { lines: string[] }; snapshot?: string; delivered: boolean }
+function baselineOf(o: DeviceObs): Baseline {
+  return { hash: o.hash ?? '', outline: o.outline, snapshot: o.snapshot, delivered: o.delivered };
+}
+const sameBaseline = (a: Baseline, b: Baseline) =>
+  a.hash === b.hash && a.outline === b.outline && a.snapshot === b.snapshot && a.delivered === b.delivered;
 const stageStore = new AsyncLocalStorage<ObsStage>();
 
 /** Run fn with its observation writes staged in `stage` (reads see the stage over the session). */
@@ -80,35 +86,39 @@ export function writeObs(ctx: McpContext, id: string, patch: Partial<DeviceObs>)
 }
 
 /** Inside a stage, whether the device's baseline (suppression hash, diff outline) would be read from the session
- *  rather than from this stage's own writes, and what that baseline is. Undefined outside a stage. */
-function sessionBaseline(ctx: McpContext, id: string): { hash: boolean; outline: boolean; base: { hash: string; outline?: { lines: string[] } } } | undefined {
+ *  rather than from this stage's own writes, what that baseline is, and what the stage had written before this
+ *  rendering (kept if the rendering is later swapped for its full form). Undefined outside a stage. */
+interface StageView { hash: boolean; outline: boolean; base: Baseline; before: Partial<DeviceObs> }
+function sessionBaseline(ctx: McpContext, id: string): StageView | undefined {
   const stage = stageStore.getStore();
   if (!stage) return undefined;
   const p = stage.get(id)?.patch ?? {};
-  const s = sessionObs(ctx, id);
-  return { hash: !('hash' in p), outline: !('outline' in p), base: { hash: s.hash ?? '', outline: s.outline } };
+  return { hash: !('hash' in p), outline: !('outline' in p), base: baselineOf(sessionObs(ctx, id)), before: { ...p } };
 }
 
-/** Remember that `text` was rendered against the session baseline `base` (see StagedDevice.dependent). */
-function recordDependent(ctx: McpContext, id: string, base: { hash: string; outline?: { lines: string[] } }, text: string, fullText: string, fullPatch: Partial<DeviceObs>): void {
+/** Remember that `text` was rendered against the session baseline (see StagedDevice.dependent). The full form's
+ *  state goes over what the stage wrote before this rendering (an image space reset, say), never instead of it. */
+function recordDependent(ctx: McpContext, id: string, view: StageView, text: string, fullText: string, fullPatch: Partial<DeviceObs>): void {
   const e = stageStore.getStore()?.get(id);
   if (!e || e.dependent) return;
-  e.dependent = { base, text, fullText, fullPatch, later: {} };
+  e.dependent = { base: view.base, text, fullText, fullPatch: { ...view.before, ...fullPatch }, later: {} };
 }
+
+/** A rendering of `device` the response must show in full: the content block reading `from` becomes `to`. */
+export interface ObsSwap { device: string; from: string; to: string }
 
 /** Commit a delivered batch's observations to the session, synchronously (so atomically): only the fields it wrote,
  *  so state another call delivered meanwhile (another device, or a field the stage never touched) is kept. When a
  *  suppressed or diffed observation's baseline changed meanwhile, it publishes the full rendering's state instead and
- *  returns the text replacements the response needs ([shown text, full text]) to match what is committed. */
-export function commitObs(ctx: McpContext, stage: ObsStage): [string, string][] {
-  const swaps: [string, string][] = [];
+ *  returns the text replacements the response needs to match what is committed. */
+export function commitObs(ctx: McpContext, stage: ObsStage): ObsSwap[] {
+  const swaps: ObsSwap[] = [];
   for (const [id, e] of stage) {
     const dep = e.dependent;
-    const now = sessionObs(ctx, id);
-    if (dep && ((now.hash ?? '') !== dep.base.hash || now.outline !== dep.base.outline)) {
+    if (dep && !sameBaseline(baselineOf(sessionObs(ctx, id)), dep.base)) {
       applyObs(ctx, id, dep.fullPatch);
       applyObs(ctx, id, dep.later);
-      swaps.push([dep.text, dep.fullText]);
+      swaps.push({ device: id, from: dep.text, to: dep.fullText });
     } else {
       applyObs(ctx, id, e.patch);
     }
@@ -311,7 +321,7 @@ export function formatUiObservation(opts: FormatUiOptions): FormatUiResult {
         ].join('\n');
         const cappedUnchanged = capActionBlock(rawUnchanged, maxChars, emptyFoot);
         if (baseline?.hash) {
-          recordDependent(ctx, d.id, baseline.base, cappedUnchanged.text, capped.text.replace(HASH_PLACEHOLDER, hash),
+          recordDependent(ctx, d.id, baseline, cappedUnchanged.text, capped.text.replace(HASH_PLACEHOLDER, hash),
             { hash, snapshot: undefined, delivered: false, outline: { lines: [] } });
         }
         return { text: cappedUnchanged.text, hash, obsCount, unchanged: true, totalElements: 0, shownElements: 0, truncated: cappedUnchanged.capped };
@@ -377,7 +387,7 @@ export function formatUiObservation(opts: FormatUiOptions): FormatUiResult {
       ].join('\n');
       const unchangedFoot = `… truncated (${maxChars} char limit); call get_ui for the full tree.`;
       const cappedUnchanged = capActionBlock(rawUnchanged, maxChars, unchangedFoot);
-      if (baseline?.hash) recordDependent(ctx, d.id, baseline.base, cappedUnchanged.text, fullText, { hash, ...binding, outline: { lines: deliveredLines } });
+      if (baseline?.hash) recordDependent(ctx, d.id, baseline, cappedUnchanged.text, fullText, { hash, ...binding, outline: { lines: deliveredLines } });
       return { text: cappedUnchanged.text, hash, obsCount, unchanged: true, totalElements: total, shownElements: 0, truncated: cappedUnchanged.capped };
     }
 
@@ -428,7 +438,7 @@ export function formatUiObservation(opts: FormatUiOptions): FormatUiResult {
   if (isDiff && baseline?.outline) {
     const plainBody = lines.join('\n');
     const plainHash = outlineHash(`${stablePrefix}${tail}\n${plainBody}`);
-    recordDependent(ctx, d.id, baseline.base, fullOut, render(plainHash, plainBody), {
+    recordDependent(ctx, d.id, baseline, fullOut, render(plainHash, plainBody), {
       ...(tree.snapshotId ? { snapshot: tree.snapshotId } : {}), delivered: true, outline: { lines }, hash: plainHash,
     });
   }

@@ -796,10 +796,16 @@ function stagingFake(initial: UiTree) {
     ...(meta?.expect ? { expect: st.expectFail ? { ok: false, outcome: 'failed', message: 'Expected "Done" to appear.' } : { ok: true, outcome: 'verified', message: 'Verified.' } } : {}),
     ...(meta?.returnUi ? { ui: st.current } : {}),
   });
-  fake.screenshot = async () => {
+  fake.screenshot = async (_id: string, opts?: { maxSize?: number }) => {
     await hold('shot');
-    return { data: Buffer.from([0xff, 0xd8, 0xff]), mime: 'image/jpeg', deviceWidth: 1080, deviceHeight: 2400, imageWidth: 461, imageHeight: 1024, scale: 2.3438 };
+    const scale = 2400 / (opts?.maxSize ?? 1024);
+    return { data: Buffer.from([0xff, 0xd8, 0xff]), mime: 'image/jpeg', deviceWidth: 1080, deviceHeight: 2400, imageWidth: Math.round(1080 / scale), imageHeight: Math.round(2400 / scale), scale };
   };
+  // wait_for(visible "Delete") rebinds refs to its own snapshot (Delete's e8) without touching the hash or outline.
+  fake.waitFor = async () => ({
+    ok: true, until: 'visible', elapsedMs: 5, snapshotId: 'snap-wait', screen: { width: 1080, height: 2400 },
+    match: { ref: 'e8', type: 'Button', text: 'Delete', center: { x: 700, y: 940 }, bounds: { x: 600, y: 900, width: 200, height: 80 }, visible: true, score: 1 },
+  });
   fake.tapRef = async (_id: string, ref: string, opts?: Record<string, unknown>) => {
     st.tapRefs.push(opts?.snapshotId as string | undefined);
     return { ok: true, delivery: 'sent', retrySafe: false, resolved: { ref, x: 200, y: 240 } };
@@ -917,10 +923,62 @@ test('overlapping batches: a get_ui(diff) whose baseline moved is delivered as t
     const ra = await a;
     assert.doesNotMatch(ra.text, /\(unchanged\)|Changes \(removed/, 'a diff against Save would be read against Delete');
     assert.match(ra.text, /Output of the last step:[\s\S]*e8 Button "Save"/);
+    await s.call('tap', { ref: 'e8' });
+    assert.equal(st.tapRefs.at(-1), 'snap-save2', 'bound to what A delivered, before any other read');
     st.current = tree('snap-save3', SAVE);
     assert.match((await s.call('get_ui', { diff: true })).text, /\(unchanged\)/);
     await s.call('tap', { ref: 'e8' });
     assert.equal(st.tapRefs.at(-1), 'snap-save3');
+  } finally { await s.close(); }
+});
+
+test('a wait_for(visible) that rebinds refs meanwhile makes a suppressed or diffed batch observation show in full (#7)', async () => {
+  const variants = {
+    'step observe=both': { steps: [{ tool: 'tap', args: { x: 1, y: 1, observe: 'both', settle_ms: 0 } }] },
+    'get_ui(diff) + end image': { steps: [{ tool: 'get_ui', args: { diff: true } }], observe_at_end: 'image', settle_ms: 0 },
+    'plain step + end both': { steps: [{ tool: 'tap', args: { x: 1, y: 1 } }], observe_at_end: 'both', settle_ms: 0 },
+  };
+  for (const [name, args] of Object.entries(variants)) {
+    const { st, fake, arm } = stagingFake(tree('snap-save', SAVE));
+    const s = await connect(fake);
+    try {
+      await s.call('get_ui');                         // delivered: Save
+      st.current = tree('snap-save2', SAVE);           // A sees the same outline: "unchanged" against Save
+      const shot = arm('shot');
+      const a = s.call('batch', args);
+      await shot.isPaused;
+      // Meanwhile wait_for binds e8 to Delete (snap-wait); the hash and outline stay Save's.
+      const w = await s.call('wait_for', { until: 'visible', text: 'Delete' });
+      assert.equal(w.isError, false, w.text);
+      shot.release();
+      const ra = await a;
+      assert.equal(ra.isError, false, `${name}: ${ra.text}`);
+      assert.doesNotMatch(ra.text, /Screen unchanged|\(unchanged\)|Changes \(removed/, `${name}: would be read against wait_for's Delete`);
+      assert.match(ra.text, /e8 Button "Save"/, name);
+      if (name !== 'plain step + end both') assert.match(ra.text, /\n1\. \w+ ok .*e8 Button "Save"/, `${name}: summary line too`);
+      await s.call('tap', { ref: 'e8' });
+      assert.equal(st.tapRefs.at(-1), 'snap-save2', `${name}: e8 is the Save A showed`);
+    } finally { await s.close(); }
+  }
+});
+
+test('a batch observation shown in full after its baseline moved keeps the stage\'s earlier writes (image space) (#7)', async () => {
+  const { st, fake, arm } = stagingFake(tree('snap-save', SAVE));
+  const s = await connect(fake);
+  try {
+    await s.call('get_ui');
+    await s.call('screenshot', { max_size: 400 });       // off the standard space: the session remembers it
+    assert.match((await s.call('tap', { x: 10, y: 10 })).text, /your last screenshot of pdtest-x was/, 'precondition');
+    st.current = tree('snap-save2', SAVE);
+    const read = arm('ui');                               // pause observe_at_end, after the step was rendered
+    const a = s.call('batch', { steps: [{ tool: 'tap', args: { x: 1, y: 1, observe: 'ui', settle_ms: 0 } }], observe_at_end: 'ui', settle_ms: 0 });
+    await read.isPaused;
+    await s.call('wait_for', { until: 'visible', text: 'Delete' });   // moves the binding, not the image space
+    read.release();
+    const ra = await a;
+    assert.match(ra.text, /Output of the last step:[\s\S]*e8 Button "Save"/);
+    // The step's UI is in the standard space, so the off-space note is gone with it.
+    assert.doesNotMatch((await s.call('tap', { x: 10, y: 10 })).text, /your last screenshot/);
   } finally { await s.close(); }
 });
 
