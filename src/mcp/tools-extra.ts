@@ -154,6 +154,7 @@ export function registerExtraTools(k: ToolKit): void {
     const lines: string[] = []; let failed = 0; let ran = 0;
     let last: ToolResult | undefined;
     let lastStep: { tool: string; args?: Record<string, unknown> } | undefined;
+    let lastLine = -1; let lastHead = '';
     const t0 = Date.now();
     for (const [i, s] of a.steps.entries()) {
       const n = i + 1;
@@ -172,22 +173,22 @@ export function registerExtraTools(k: ToolKit): void {
       last = r;
       lastStep = s;
       delivered = stage;
-      lines.push(`${n}. ${s.tool} ${r.isError ? 'FAILED' : 'ok'} (${Date.now() - ts} ms): ${oneLine(r)}`);
+      lastHead = `${n}. ${s.tool} ${r.isError ? 'FAILED' : 'ok'} (${Date.now() - ts} ms): `;
+      lastLine = lines.length;
+      lines.push(lastHead + oneLine(r));
       if (r.isError) {
         failed++;
         if (stop) { if (n < a.steps.length) lines.push(`Stopped at step ${n} (stop_on_error); ${a.steps.length - n} step(s) not run.`); break; }
       }
       if (extra?.signal?.aborted) { lines.push('Cancelled.'); break; }
     }
-    const content: Content[] = [text(`Batch: ${ran}/${a.steps.length} step(s) run, ${failed} failed, ${secs(Date.now() - t0)}.\n${lines.join('\n')}`)];
-    if (last) {
-      const full = last.content.filter((x) => x.type === 'text').map((x) => (x as { text: string }).text).join('\n');
-      if (full.includes('\n') || full.length > 240) content.push(text(`Output of the last step:\n${full}`));
-      content.push(...last.content.filter((x) => x.type === 'image'));
-    }
+    // A cancelled call's reply is discarded (the MCP SDK drops replies to aborted requests): the agent sees none of it,
+    // so a cancelled batch takes no end observation and commits nothing.
+    const aborted = () => Boolean(extra?.signal?.aborted);
+    const endContent: Content[] = [];
     // The end observation is delivered with the last step's output, so it reads (suppression, diff) and writes over
     // that step's stage, and both reach the session together, when the response does.
-    await runStaged(delivered, async () => {
+    if (!aborted()) await runStaged(delivered, async () => {
       const lastHadExpect = Boolean(lastStep?.args && (lastStep.args as Record<string, unknown>).expect !== undefined && (lastStep.args as Record<string, unknown>).expect !== null);
       const endSettle = a.settle_ms ?? (lastHadExpect ? 0 : 700);
       if (endMode === 'ui' || endMode === 'both') {
@@ -197,27 +198,44 @@ export function registerExtraTools(k: ToolKit): void {
           try {
             const tree = await c.ui(d.id, { ocrFallback: true });
             const formatted = await formatUi(d, tree, { mode: 'action' });
-            content.push(text(formatted.text));
+            endContent.push(text(formatted.text));
           } catch (e) {
-            content.push(text(`UI observation unavailable (${(e as Error)?.message ?? String(e)}); call get_ui or screenshot.`));
+            endContent.push(text(`UI observation unavailable (${(e as Error)?.message ?? String(e)}); call get_ui or screenshot.`));
           }
           if (endMode === 'both') {
-            try { content.push(...(await shot(d))); }
-            catch (e) { content.push(text(`Screenshot unavailable (${(e as Error)?.message ?? String(e)}); call screenshot.`)); }
+            try { endContent.push(...(await shot(d))); }
+            catch (e) { endContent.push(text(`Screenshot unavailable (${(e as Error)?.message ?? String(e)}); call screenshot.`)); }
           }
-        } catch (e) { content.push(text(`UI observation unavailable (${(e as Error)?.message ?? String(e)}); call get_ui or screenshot.`)); }
+        } catch (e) { endContent.push(text(`UI observation unavailable (${(e as Error)?.message ?? String(e)}); call get_ui or screenshot.`)); }
       } else if (endMode === 'image') {
         try {
           const d = await target(a.device);
           if (endSettle > 0) await sleep(endSettle);
-          try { content.push(...(await shot(d))); }
-          catch (e) { content.push(text(`Screenshot unavailable (${(e as Error)?.message ?? String(e)}); call screenshot.`)); }
-        } catch (e) { content.push(text(`Screenshot unavailable (${(e as Error)?.message ?? String(e)}); call screenshot.`)); }
+          try { endContent.push(...(await shot(d))); }
+          catch (e) { endContent.push(text(`Screenshot unavailable (${(e as Error)?.message ?? String(e)}); call screenshot.`)); }
+        } catch (e) { endContent.push(text(`Screenshot unavailable (${(e as Error)?.message ?? String(e)}); call screenshot.`)); }
       } else if (a.settle_ms) {
         await sleep(a.settle_ms);
       }
     });
-    commitObs(k.ctx, delivered);
+    if (!aborted()) {
+      // If another call delivered something for a device meanwhile, a suppressed/diffed observation here is shown in
+      // full instead, matching the state committed with it.
+      const swaps = commitObs(k.ctx, delivered);
+      if (swaps.length) {
+        const swap = (cs: Content[]): Content[] => cs.map((x) => (x.type === 'text'
+          ? { ...x, text: swaps.reduce((t, [from, to]) => t.replace(from, () => to), (x as { text: string }).text) } : x));
+        if (last) { last = { ...last, content: swap(last.content) }; lines[lastLine] = lastHead + oneLine(last); }
+        endContent.splice(0, endContent.length, ...swap(endContent));
+      }
+    }
+    const content: Content[] = [text(`Batch: ${ran}/${a.steps.length} step(s) run, ${failed} failed, ${secs(Date.now() - t0)}.\n${lines.join('\n')}`)];
+    if (last) {
+      const full = last.content.filter((x) => x.type === 'text').map((x) => (x as { text: string }).text).join('\n');
+      if (full.includes('\n') || full.length > 240) content.push(text(`Output of the last step:\n${full}`));
+      content.push(...last.content.filter((x) => x.type === 'image'));
+    }
+    content.push(...endContent);
     return { content, isError: failed > 0 };
   });
 

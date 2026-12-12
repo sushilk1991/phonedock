@@ -719,10 +719,11 @@ test('a ref tapped while a batch is still running never resolves against its und
     root: [el('e8', 'Button', 600, 900, 200, 80, { text: 'Delete', clickable: true })],
   };
   let current = save;
+  let endTree: UiTree | undefined;
   let gate: { paused: () => void; resume: Promise<void> } | undefined;
   const tapRefs: (string | undefined)[] = [];
   const fake = androidFake({ width: 1080, height: 2400 }, { width: 1080, height: 2400 }, save.root);
-  fake.ui = async () => current;
+  fake.ui = async () => endTree ?? current;
   fake.tap = async (_id: string, _x: number, _y: number, _label?: string, meta?: Record<string, unknown>) =>
     ({ ok: true, delivery: 'sent', retrySafe: false, ...(meta?.returnUi ? { ui: current } : {}) });
   fake.screenshot = async () => {
@@ -766,9 +767,160 @@ test('a ref tapped while a batch is still running never resolves against its und
     await s.call('tap', { ref: 'e8' });
     assert.equal(tapRefs.at(-1), 'snap-delete', 'delivered by the batch response');
 
-    // observe_at_end suppresses against the last step it is delivered with, and its binding commits with the response.
+    // observe_at_end suppresses against the last step it is delivered with (a new screen here, not the session's
+    // Delete), and the end observation's own snapshot is what the next ref binds to.
+    current = { ...save, snapshotId: 'snap-step' };
+    endTree = { ...save, snapshotId: 'snap-end' };
     const b3 = await s.call('batch', { steps: [{ tool: 'tap', args: { x: 1, y: 1, observe: 'ui', settle_ms: 0 } }], observe_at_end: 'ui', settle_ms: 0 });
-    assert.match(b3.text, /Screen unchanged/);
+    assert.match(b3.text, /Output of the last step:[\s\S]*e8 Button "Save"/, 'the step is a new screen: shown in full');
+    assert.match(b3.text, /Screen unchanged \(obs=#\d+, hash=\w+, snapshot=snap-end\)/, 'the end observation is suppressed against the step');
+    await s.call('tap', { ref: 'e8' });
+    assert.equal(tapRefs.at(-1), 'snap-end');
+  } finally { await s.close(); }
+});
+
+/** A tree fake for the batch staging tests: the screen (`current`), tap(ref) snapshots, and one-shot gates that pause
+ *  the next screenshot or the next ui read until released. */
+function stagingFake(initial: UiTree) {
+  const st = {
+    current: initial,
+    tapRefs: [] as (string | undefined)[],
+    expectFail: false,
+    gates: { shot: undefined as Gate | undefined, ui: undefined as Gate | undefined },
+  };
+  const fake = androidFake({ width: 1080, height: 2400 }, { width: 1080, height: 2400 }, initial.root);
+  const hold = async (k: 'shot' | 'ui') => { const g = st.gates[k]; st.gates[k] = undefined; if (g) { g.paused(); await g.resume; } };
+  fake.ui = async () => { const t = st.current; await hold('ui'); return t; };
+  fake.tap = async (_id: string, _x: number, _y: number, _label?: string, meta?: Record<string, unknown>) => ({
+    ok: true, delivery: 'sent', retrySafe: false,
+    ...(meta?.expect ? { expect: st.expectFail ? { ok: false, outcome: 'failed', message: 'Expected "Done" to appear.' } : { ok: true, outcome: 'verified', message: 'Verified.' } } : {}),
+    ...(meta?.returnUi ? { ui: st.current } : {}),
+  });
+  fake.screenshot = async () => {
+    await hold('shot');
+    return { data: Buffer.from([0xff, 0xd8, 0xff]), mime: 'image/jpeg', deviceWidth: 1080, deviceHeight: 2400, imageWidth: 461, imageHeight: 1024, scale: 2.3438 };
+  };
+  fake.tapRef = async (_id: string, ref: string, opts?: Record<string, unknown>) => {
+    st.tapRefs.push(opts?.snapshotId as string | undefined);
+    return { ok: true, delivery: 'sent', retrySafe: false, resolved: { ref, x: 200, y: 240 } };
+  };
+  /** Arm a gate: returns a promise that resolves once something is paused on it, and the release function. */
+  const arm = (k: 'shot' | 'ui') => {
+    let resume!: () => void; let paused!: () => void;
+    const isPaused = new Promise<void>((r) => { paused = r; });
+    st.gates[k] = { paused, resume: new Promise<void>((r) => { resume = r; }) };
+    return { isPaused, release: () => resume() };
+  };
+  return { st, fake, arm };
+}
+interface Gate { paused: () => void; resume: Promise<void> }
+const tree = (snapshotId: string, root: UiElement[]): UiTree => ({ source: 'accessibility', screen: { width: 1080, height: 2400 }, capturedAt: '', snapshotId, root });
+const SAVE = [el('e8', 'Button', 100, 200, 200, 80, { text: 'Save', clickable: true })];
+const DELETE = [el('e8', 'Button', 600, 900, 200, 80, { text: 'Delete', clickable: true })];
+/** Let the in-memory transport deliver the cancellation notification to the server (it hops through microtasks). */
+const settle = () => new Promise<void>((r) => setTimeout(r, 30));
+
+test('a cancelled batch commits nothing it observed, in a step or in observe_at_end; a failed expectation that shows UI still commits (#7)', async () => {
+  const { st, fake, arm } = stagingFake(tree('snap-save', SAVE));
+  const s = await connect(fake);
+  const cancelled = async (args: Record<string, unknown>, gate: ReturnType<typeof arm>) => {
+    const ac = new AbortController();
+    const p = s.client.callTool({ name: 'batch', arguments: args }, undefined, { signal: ac.signal }).then(() => 'replied', () => 'aborted');
+    await gate.isPaused;
+    ac.abort();
+    await settle();
+    gate.release();
+    assert.equal(await p, 'aborted');
+    await settle();       // the batch finishes server-side after the client gave up
+  };
+  try {
+    await s.call('get_ui');                        // delivered: Save
+    st.current = tree('snap-delete', DELETE);
+
+    // Cancelled while its step's screenshot is taken: Delete never reaches the agent, so nothing of it may bind.
+    await cancelled({ steps: [{ tool: 'tap', args: { x: 1, y: 1, observe: 'both', settle_ms: 0 } }] }, arm('shot'));
+    await s.call('tap', { ref: 'e8' });
+    assert.equal(st.tapRefs.at(-1), 'snap-save');
+
+    // Cancelled while observe_at_end reads the screen.
+    await cancelled({ steps: [{ tool: 'tap', args: { x: 1, y: 1 } }], observe_at_end: 'ui', settle_ms: 0 }, arm('ui'));
+    await s.call('tap', { ref: 'e8' });
+    assert.equal(st.tapRefs.at(-1), 'snap-save');
+    // ...and the next look at Delete is shown in full, never "unchanged" against a tree the agent didn't get.
+    const look = await s.call('tap', { x: 1, y: 1, observe: 'ui', settle_ms: 0 });
+    assert.match(look.text, /e8 Button "Delete"/);
+    assert.doesNotMatch(look.text, /Screen unchanged/);
+
+    // A failed expectation is an error, but its UI was delivered: it binds.
+    st.current = tree('snap-done', [el('e9', 'Button', 100, 200, 200, 80, { text: 'Done?', clickable: true })]);
+    st.expectFail = true;
+    const failedExpect = await s.call('batch', { steps: [{ tool: 'tap', args: { x: 1, y: 1, observe: 'ui', expect: { visible: 'Done' } } }] });
+    assert.equal(failedExpect.isError, true);
+    assert.match(failedExpect.text, /e9 Button "Done\?"/);
+    await s.call('tap', { ref: 'e9' });
+    assert.equal(st.tapRefs.at(-1), 'snap-done');
+  } finally { await s.close(); }
+});
+
+test('overlapping batches: a suppressed observation whose baseline moved is delivered in full, with its own binding, outline and hash (#7)', async () => {
+  for (const kind of ['nonempty', 'empty'] as const) {
+    const first = kind === 'nonempty' ? tree('snap-save', SAVE) : tree('snap-blank', []);
+    const { st, fake, arm } = stagingFake(first);
+    const s = await connect(fake);
+    try {
+      await s.call('get_ui');                      // delivered baseline
+      // Batch A sees the same screen again (a new snapshot): "Screen unchanged" against the session baseline...
+      st.current = kind === 'nonempty' ? tree('snap-save2', SAVE) : tree('snap-blank2', []);
+      const shot = arm('shot');
+      const a = s.call('batch', { steps: [{ tool: 'tap', args: { x: 1, y: 1, observe: 'both', settle_ms: 0 } }] });
+      await shot.isPaused;
+      // ...but batch B delivers Delete for the same device before A returns, moving that baseline.
+      st.current = tree('snap-delete', DELETE);
+      const b = await s.call('batch', { steps: [{ tool: 'tap', args: { x: 2, y: 2, observe: 'ui', settle_ms: 0 } }] });
+      assert.match(b.text, /e8 Button "Delete"/);
+      shot.release();
+      const ra = await a;
+      assert.equal(ra.isError, false, ra.text);
+      assert.doesNotMatch(ra.text, /Screen unchanged/, `${kind}: "unchanged" would be read against Delete`);
+      if (kind === 'nonempty') {
+        assert.match(ra.text, /Output of the last step:[\s\S]*e8 Button "Save"/);
+        assert.match(ra.text, /1\. tap ok .*e8 Button "Save"/, 'the step summary line matches too');
+        await s.call('tap', { ref: 'e8' });
+        assert.equal(st.tapRefs.at(-1), 'snap-save2', 'binding from what A delivered');
+        st.current = tree('snap-save3', SAVE);
+        const diff = await s.call('get_ui', { diff: true });
+        assert.match(diff.text, /\(unchanged\)/, 'the diff baseline is A\'s Save outline, not B\'s Delete');
+      } else {
+        assert.match(ra.text, /No UI elements found/);
+        const refused = await s.call('tap', { ref: 'e8' });
+        assert.equal(refused.isError, true, 'an empty screen leaves no refs');
+        st.current = tree('snap-blank3', []);
+        const again = await s.call('tap', { x: 1, y: 1, observe: 'ui', settle_ms: 0 });
+        assert.match(again.text, /Screen unchanged/, 'the suppression hash is A\'s empty screen');
+      }
+    } finally { await s.close(); }
+  }
+});
+
+test('overlapping batches: a get_ui(diff) whose baseline moved is delivered as the full list (#7)', async () => {
+  const { st, fake, arm } = stagingFake(tree('snap-save', SAVE));
+  const s = await connect(fake);
+  try {
+    await s.call('get_ui');
+    st.current = tree('snap-save2', SAVE);
+    const shot = arm('shot');      // observe_at_end's screenshot pauses A after its diff was formatted
+    const a = s.call('batch', { steps: [{ tool: 'get_ui', args: { diff: true } }], observe_at_end: 'image', settle_ms: 0 });
+    await shot.isPaused;
+    st.current = tree('snap-delete', DELETE);
+    await s.call('get_ui');        // delivered meanwhile: Delete
+    shot.release();
+    const ra = await a;
+    assert.doesNotMatch(ra.text, /\(unchanged\)|Changes \(removed/, 'a diff against Save would be read against Delete');
+    assert.match(ra.text, /Output of the last step:[\s\S]*e8 Button "Save"/);
+    st.current = tree('snap-save3', SAVE);
+    assert.match((await s.call('get_ui', { diff: true })).text, /\(unchanged\)/);
+    await s.call('tap', { ref: 'e8' });
+    assert.equal(st.tapRefs.at(-1), 'snap-save3');
   } finally { await s.close(); }
 });
 
