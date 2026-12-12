@@ -9,7 +9,7 @@ import { PhoneDockApiError, type AlertActionInput, type Handoff, type SystemGest
 import { describePrompt } from '../core/prompts.ts';
 import type { Content, ToolKit, ToolResult } from './server.ts';
 import { toExpect } from './args.ts';
-import { noteBatchDeviceWrite, restoreBatchDevices, runInBatchScope, type DeviceObsSnapshot } from './ui-format.ts';
+import { commitObs, readObs, runStaged, writeObs, type ObsStage } from './ui-format.ts';
 
 /** The one-line warning get_ui / screenshot add when a system prompt is on screen. */
 export function promptWarning(p: SystemPrompt): string {
@@ -74,8 +74,8 @@ export function registerExtraTools(k: ToolKit): void {
     }
     const body: Record<string, unknown> = { value: a.value, clear: a.clear, submit: a.submit, secret: a.secret, match: a.match, index: a.index, type: a.element_type, ...(expect ? { expect } : {}), ...uiOpts(mode, a.settle_ms, 700, !!expect) };
     if (ref) {
-      const snapshotId = k.ctx.snapshots?.get(d.id);
-      if (!snapshotId && !k.ctx.deliveredTree?.has(d.id)) {
+      const { snapshot: snapshotId, delivered } = readObs(k.ctx, d.id);
+      if (!snapshotId && !delivered) {
         throw new Error(`No UI tree has been read for ${d.name} in this session: call get_ui (or an action with observe="ui") before filling ref "${ref}".`);
       }
       body.ref = ref;
@@ -122,10 +122,7 @@ export function registerExtraTools(k: ToolKit): void {
     if (a.until !== 'idle' && !a.text && !a.element_id && !a.element_type) throw new Error(`until="${a.until}" needs text, element_id or element_type`);
     const r = await c.waitFor(d.id, { until: a.until, text: a.text, id: a.element_id, type: a.element_type, match: a.match, timeoutMs: a.timeout_ms ?? 10_000, intervalMs: a.interval_ms, stableMs: a.stable_ms });
     if (a.until === 'visible') {
-      noteBatchDeviceWrite(k.ctx, d.id);
-      k.ctx.snapshots ??= new Map();
-      if (r.snapshotId) k.ctx.snapshots.set(d.id, r.snapshotId); else k.ctx.snapshots.delete(d.id);
-      (k.ctx.deliveredTree ??= new Set()).add(d.id);
+      writeObs(k.ctx, d.id, { snapshot: r.snapshotId || undefined, delivered: true });
       k.spaceOf(d, r.screen);
     }
     const sc = await imgScale(d);
@@ -151,17 +148,16 @@ export function registerExtraTools(k: ToolKit): void {
   }, async (a, extra) => {
     const endMode = resolveObserve(a.observe_at_end, a.screenshot_at_end);
     const stop = a.stop_on_error !== false;
-    // Track pre-batch state ONLY for devices this batch actually touches, so rolling back hidden observations
-    // never disturbs concurrent observations on other devices.
-    const touchedDevices = new Map<string, DeviceObsSnapshot>();
+    // Each step stages what it observed (ref binding, outline, suppression hash, image space): only the last step's
+    // output reaches the agent, and only when this call returns, so only that stage is committed, at the end (#7).
+    let delivered: ObsStage = new Map();
     const lines: string[] = []; let failed = 0; let ran = 0;
     let last: ToolResult | undefined;
     let lastStep: { tool: string; args?: Record<string, unknown> } | undefined;
     const t0 = Date.now();
     for (const [i, s] of a.steps.entries()) {
-      // Every prior step is no longer the last step, so its observation was not delivered; roll back only devices it touched.
-      if (i > 0) restoreBatchDevices(k.ctx, touchedDevices);
       const n = i + 1;
+      const stage: ObsStage = new Map();
       let r: ToolResult;
       const h = handlers.get(s.tool);
       const ts = Date.now();
@@ -170,11 +166,12 @@ export function registerExtraTools(k: ToolKit): void {
       else {
         const args: Record<string, unknown> = { ...(s.args ?? {}) };
         if (a.device && args.device === undefined) args.device = a.device;
-        try { r = await runInBatchScope(touchedDevices, () => h(args, extra)); } catch (e) { r = errorResult(e); }
+        try { r = await runStaged(stage, () => h(args, extra)); } catch (e) { r = errorResult(e); }
         ran++;
       }
       last = r;
       lastStep = s;
+      delivered = stage;
       lines.push(`${n}. ${s.tool} ${r.isError ? 'FAILED' : 'ok'} (${Date.now() - ts} ms): ${oneLine(r)}`);
       if (r.isError) {
         failed++;
@@ -188,34 +185,39 @@ export function registerExtraTools(k: ToolKit): void {
       if (full.includes('\n') || full.length > 240) content.push(text(`Output of the last step:\n${full}`));
       content.push(...last.content.filter((x) => x.type === 'image'));
     }
-    const lastHadExpect = Boolean(lastStep?.args && (lastStep.args as Record<string, unknown>).expect !== undefined && (lastStep.args as Record<string, unknown>).expect !== null);
-    const endSettle = a.settle_ms ?? (lastHadExpect ? 0 : 700);
-    if (endMode === 'ui' || endMode === 'both') {
-      try {
-        const d = await target(a.device);
-        if (endSettle > 0) await sleep(endSettle);
+    // The end observation is delivered with the last step's output, so it reads (suppression, diff) and writes over
+    // that step's stage, and both reach the session together, when the response does.
+    await runStaged(delivered, async () => {
+      const lastHadExpect = Boolean(lastStep?.args && (lastStep.args as Record<string, unknown>).expect !== undefined && (lastStep.args as Record<string, unknown>).expect !== null);
+      const endSettle = a.settle_ms ?? (lastHadExpect ? 0 : 700);
+      if (endMode === 'ui' || endMode === 'both') {
         try {
-          const tree = await c.ui(d.id, { ocrFallback: true });
-          const formatted = await formatUi(d, tree, { mode: 'action' });
-          content.push(text(formatted.text));
-        } catch (e) {
-          content.push(text(`UI observation unavailable (${(e as Error)?.message ?? String(e)}); call get_ui or screenshot.`));
-        }
-        if (endMode === 'both') {
+          const d = await target(a.device);
+          if (endSettle > 0) await sleep(endSettle);
+          try {
+            const tree = await c.ui(d.id, { ocrFallback: true });
+            const formatted = await formatUi(d, tree, { mode: 'action' });
+            content.push(text(formatted.text));
+          } catch (e) {
+            content.push(text(`UI observation unavailable (${(e as Error)?.message ?? String(e)}); call get_ui or screenshot.`));
+          }
+          if (endMode === 'both') {
+            try { content.push(...(await shot(d))); }
+            catch (e) { content.push(text(`Screenshot unavailable (${(e as Error)?.message ?? String(e)}); call screenshot.`)); }
+          }
+        } catch (e) { content.push(text(`UI observation unavailable (${(e as Error)?.message ?? String(e)}); call get_ui or screenshot.`)); }
+      } else if (endMode === 'image') {
+        try {
+          const d = await target(a.device);
+          if (endSettle > 0) await sleep(endSettle);
           try { content.push(...(await shot(d))); }
           catch (e) { content.push(text(`Screenshot unavailable (${(e as Error)?.message ?? String(e)}); call screenshot.`)); }
-        }
-      } catch (e) { content.push(text(`UI observation unavailable (${(e as Error)?.message ?? String(e)}); call get_ui or screenshot.`)); }
-    } else if (endMode === 'image') {
-      try {
-        const d = await target(a.device);
-        if (endSettle > 0) await sleep(endSettle);
-        try { content.push(...(await shot(d))); }
-        catch (e) { content.push(text(`Screenshot unavailable (${(e as Error)?.message ?? String(e)}); call screenshot.`)); }
-      } catch (e) { content.push(text(`Screenshot unavailable (${(e as Error)?.message ?? String(e)}); call screenshot.`)); }
-    } else if (a.settle_ms) {
-      await sleep(a.settle_ms);
-    }
+        } catch (e) { content.push(text(`Screenshot unavailable (${(e as Error)?.message ?? String(e)}); call screenshot.`)); }
+      } else if (a.settle_ms) {
+        await sleep(a.settle_ms);
+      }
+    });
+    commitObs(k.ctx, delivered);
     return { content, isError: failed > 0 };
   });
 

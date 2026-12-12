@@ -13,7 +13,9 @@ export const OBSERVE_MAX_ELEMENTS = 120;
 export const OBSERVE_MAX_CHARS = 8000;
 const HASH_PLACEHOLDER = '0'.repeat(16);
 
-export interface DeviceObsSnapshot {
+/** What the agent has been shown of one device: the snapshot its refs resolve against, the get_ui(diff) baseline,
+ *  the unchanged-screen hash, whether its last image was off the standard space, and whether it has seen a tree. */
+export interface DeviceObs {
   snapshot?: string;
   outline?: { lines: string[] };
   hash?: string;
@@ -21,50 +23,60 @@ export interface DeviceObsSnapshot {
   delivered: boolean;
 }
 
-const batchSavedStore = new AsyncLocalStorage<Map<string, DeviceObsSnapshot>>();
+/** Observations a batch step made, per device, not yet in the session: a step's response is delivered only if it is
+ *  the batch's last, and only when the batch returns. Until then a concurrent call (tap(ref=…) on the same device)
+ *  must resolve against what the agent was really shown, so batch steps write here and the batch commits the
+ *  delivered step's stage when it returns (#7). */
+export type ObsStage = Map<string, Partial<DeviceObs>>;
+const stageStore = new AsyncLocalStorage<ObsStage>();
 
-/** Run a batch step in an async scope that records pre-step state only for devices this batch touches. */
-export function runInBatchScope<T>(saved: Map<string, DeviceObsSnapshot>, fn: () => Promise<T>): Promise<T> {
-  return batchSavedStore.run(saved, fn);
+/** Run fn with its observation writes staged in `stage` (reads see the stage over the session). */
+export function runStaged<T>(stage: ObsStage, fn: () => Promise<T>): Promise<T> {
+  return stageStore.run(stage, fn);
 }
 
-/** Snapshot a device's prior delivered observation state the first time a batch step touches it. */
-export function noteBatchDeviceWrite(ctx: McpContext, deviceId: string): void {
-  const saved = batchSavedStore.getStore();
-  if (!saved || saved.has(deviceId)) return;
-  saved.set(deviceId, {
-    snapshot: ctx.snapshots?.get(deviceId),
-    outline: ctx.outlines?.get(deviceId),
-    hash: ctx.uiObs?.get(deviceId)?.hash,
-    offSpace: ctx.offSpace?.get(deviceId),
-    delivered: Boolean(ctx.deliveredTree?.has(deviceId)),
-  });
+function sessionObs(ctx: McpContext, id: string): DeviceObs {
+  return {
+    snapshot: ctx.snapshots?.get(id), outline: ctx.outlines?.get(id), hash: ctx.uiObs?.get(id)?.hash,
+    offSpace: ctx.offSpace?.get(id), delivered: Boolean(ctx.deliveredTree?.has(id)),
+  };
 }
 
-/** Roll back session observation state only for the specific device(s) this batch touched, never clearing other devices. */
-export function restoreBatchDevices(ctx: McpContext, saved: Map<string, DeviceObsSnapshot>): void {
-  for (const [devId, prev] of saved) {
-    if (ctx.snapshots) {
-      if (prev.snapshot !== undefined) ctx.snapshots.set(devId, prev.snapshot);
-      else ctx.snapshots.delete(devId);
-    }
-    if (ctx.outlines) {
-      if (prev.outline !== undefined) ctx.outlines.set(devId, prev.outline);
-      else ctx.outlines.delete(devId);
-    }
-    if (ctx.uiObs) {
-      const cur = ctx.uiObs.get(devId);
-      if (cur) ctx.uiObs.set(devId, { ...cur, hash: prev.hash ?? '' });
-    }
-    if (ctx.offSpace) {
-      if (prev.offSpace !== undefined) ctx.offSpace.set(devId, prev.offSpace);
-      else ctx.offSpace.delete(devId);
-    }
-    if (ctx.deliveredTree) {
-      if (prev.delivered) ctx.deliveredTree.add(devId);
-      else ctx.deliveredTree.delete(devId);
-    }
-  }
+/** A device's observation state as the current call sees it: its own staged writes over the session's. */
+export function readObs(ctx: McpContext, id: string): DeviceObs {
+  return { ...sessionObs(ctx, id), ...stageStore.getStore()?.get(id) };
+}
+
+function applyObs(ctx: McpContext, id: string, p: Partial<DeviceObs>): void {
+  const put = <V>(m: Map<string, V>, v: V | undefined) => { if (v === undefined) m.delete(id); else m.set(id, v); };
+  if ('snapshot' in p) put(ctx.snapshots ??= new Map(), p.snapshot);
+  if ('outline' in p) put(ctx.outlines ??= new Map(), p.outline);
+  if ('offSpace' in p) put(ctx.offSpace ??= new Map(), p.offSpace);
+  if ('hash' in p) { const m = ctx.uiObs ??= new Map(); m.set(id, { hash: p.hash ?? '', count: m.get(id)?.count ?? 0 }); }
+  if ('delivered' in p) { const set = ctx.deliveredTree ??= new Set(); if (p.delivered) set.add(id); else set.delete(id); }
+}
+
+/** Record what the agent is shown of a device: staged inside a batch step, straight into the session otherwise.
+ *  A key present with `undefined` clears it. */
+export function writeObs(ctx: McpContext, id: string, patch: Partial<DeviceObs>): void {
+  const stage = stageStore.getStore();
+  if (!stage) { applyObs(ctx, id, patch); return; }
+  stage.set(id, { ...stage.get(id), ...patch });
+}
+
+/** Commit a delivered batch step's observations to the session: only the fields it wrote, so state another call
+ *  delivered meanwhile (another device, or a field this step never touched) is kept. */
+export function commitObs(ctx: McpContext, stage: ObsStage): void {
+  for (const [id, patch] of stage) applyObs(ctx, id, patch);
+}
+
+/** Next observation number for a device. The counter is session-wide and never rolls back, staged or not, so an
+ *  obs=#n the agent never saw is simply skipped. */
+function nextObsCount(ctx: McpContext, id: string): number {
+  const m = ctx.uiObs ??= new Map();
+  const count = (m.get(id)?.count ?? 0) + 1;
+  m.set(id, { hash: m.get(id)?.hash ?? '', count });
+  return count;
 }
 
 /** Resolve `observe` + legacy `return_screenshot`, rejecting conflicting combinations before sending input. */
@@ -143,13 +155,10 @@ export interface FormatUiResult {
  *  prompt/human warnings, OCR notes, and overlay window lines), so equal hashes guarantee identical output. */
 export function formatUiObservation(opts: FormatUiOptions): FormatUiResult {
   const { ctx, device: d, tree, mode } = opts;
-  noteBatchDeviceWrite(ctx, d.id);
-  ctx.snapshots ??= new Map();
-  if (opts.coordinateSpace !== 'device') ctx.offSpace?.delete(d.id);
-
-  ctx.uiObs ??= new Map();
-  const prevObs = ctx.uiObs.get(d.id);
-  const obsCount = (prevObs?.count ?? 0) + 1;
+  if (opts.coordinateSpace !== 'device' && readObs(ctx, d.id).offSpace) writeObs(ctx, d.id, { offSpace: undefined });
+  const prev = readObs(ctx, d.id);
+  const prevHash = prev.hash;
+  const obsCount = nextObsCount(ctx, d.id);
 
   const s = opts.coordinateSpace === 'device' ? { ...opts.scale, scale: 1 } : opts.scale;
   const sc = s.scale || 1;
@@ -245,12 +254,10 @@ export function formatUiObservation(opts: FormatUiOptions): FormatUiResult {
         ? `${stablePrefix}${capped.text.slice(prefix.length)}`
         : `${stablePrefix}${tail}\nNo UI elements found — take a screenshot to see the screen.`;
       const hash = outlineHash(stableOut);
-      ctx.uiObs.set(d.id, { hash, count: obsCount });
       // An empty screen has no refs: clear any prior snapshot binding so stale refs can never resolve.
-      ctx.snapshots.delete(d.id);
-      ctx.deliveredTree?.delete(d.id);
+      writeObs(ctx, d.id, { hash, snapshot: undefined, delivered: false });
 
-      if (prevObs && prevObs.hash && prevObs.hash === hash) {
+      if (prevHash && prevHash === hash) {
         const rawUnchanged = [
           `Screen unchanged (obs=#${obsCount}, hash=${hash}${tree.snapshotId ? `, snapshot=${tree.snapshotId}` : ''}).`,
           ...warnings,
@@ -258,8 +265,7 @@ export function formatUiObservation(opts: FormatUiOptions): FormatUiResult {
         const cappedUnchanged = capActionBlock(rawUnchanged, maxChars, emptyFoot);
         return { text: cappedUnchanged.text, hash, obsCount, unchanged: true, totalElements: 0, shownElements: 0, truncated: cappedUnchanged.capped };
       }
-      ctx.outlines ??= new Map();
-      ctx.outlines.set(d.id, { lines: [] });
+      writeObs(ctx, d.id, { outline: { lines: [] } });
       return { text: capped.text.replace(HASH_PLACEHOLDER, hash), hash, obsCount, unchanged: false, totalElements: 0, shownElements: 0, truncated: capped.capped };
     }
 
@@ -304,17 +310,12 @@ export function formatUiObservation(opts: FormatUiOptions): FormatUiResult {
       : [`${stablePrefix}${tail}`, ...kept, ...(truncated ? [foot] : [])].join('\n');
     const hash = outlineHash(stableOut);
 
-    ctx.uiObs.set(d.id, { hash, count: obsCount });
+    writeObs(ctx, d.id, { hash });
 
     // Action-mode unchanged-screen suppression: equal hashes guarantee identical printed outline by construction.
-    if (prevObs && prevObs.hash && prevObs.hash === hash) {
-      if (!cappedHead.capped && kept.length > 0) {
-        if (tree.snapshotId) ctx.snapshots.set(d.id, tree.snapshotId);
-        (ctx.deliveredTree ??= new Set()).add(d.id);
-      } else {
-        ctx.snapshots.delete(d.id);
-        ctx.deliveredTree?.delete(d.id);
-      }
+    if (prevHash && prevHash === hash) {
+      if (!cappedHead.capped && kept.length > 0) writeObs(ctx, d.id, { ...(tree.snapshotId ? { snapshot: tree.snapshotId } : {}), delivered: true });
+      else writeObs(ctx, d.id, { snapshot: undefined, delivered: false });
       const rawUnchanged = [
         `Screen unchanged (obs=#${obsCount}, hash=${hash}${tree.snapshotId ? `, snapshot=${tree.snapshotId}` : ''}).`,
         ...warnings,
@@ -325,15 +326,9 @@ export function formatUiObservation(opts: FormatUiOptions): FormatUiResult {
     }
 
     const deliveredLines = cappedHead.capped ? [] : kept;
-    if (deliveredLines.length > 0) {
-      if (tree.snapshotId) ctx.snapshots.set(d.id, tree.snapshotId);
-      (ctx.deliveredTree ??= new Set()).add(d.id);
-    } else {
-      ctx.snapshots.delete(d.id);
-      ctx.deliveredTree?.delete(d.id);
-    }
-    ctx.outlines ??= new Map();
-    ctx.outlines.set(d.id, { lines: deliveredLines });
+    if (deliveredLines.length > 0) writeObs(ctx, d.id, { ...(tree.snapshotId ? { snapshot: tree.snapshotId } : {}), delivered: true });
+    else writeObs(ctx, d.id, { snapshot: undefined, delivered: false });
+    writeObs(ctx, d.id, { outline: { lines: deliveredLines } });
 
     return {
       text: finalTemplate.replace(HASH_PLACEHOLDER, hash),
@@ -353,21 +348,14 @@ export function formatUiObservation(opts: FormatUiOptions): FormatUiResult {
 
   if (!lines.length) {
     const hash = outlineHash(`${stablePrefix}${tail}\nNo UI elements found — take a screenshot to see the screen.`);
-    ctx.uiObs.set(d.id, { hash, count: obsCount });
     // An empty screen has no refs: clear any prior snapshot binding so stale refs can never resolve.
-    ctx.snapshots.delete(d.id);
-    ctx.deliveredTree?.delete(d.id);
-    ctx.outlines ??= new Map();
-    ctx.outlines.set(d.id, { lines: [] });
+    writeObs(ctx, d.id, { hash, snapshot: undefined, delivered: false, outline: { lines: [] } });
     const head = `UI of ${d.name} via ${tree.source}; obs=#${obsCount} hash=${hash}; ${tail}`;
     return { text: `${head}\nNo UI elements found — take a screenshot to see the screen.`, hash, obsCount, unchanged: false, totalElements: 0, shownElements: 0, truncated: false };
   }
 
-  if (tree.snapshotId) ctx.snapshots.set(d.id, tree.snapshotId);
-  (ctx.deliveredTree ??= new Set()).add(d.id);
-  ctx.outlines ??= new Map();
-  const previous = ctx.outlines.get(d.id);
-  ctx.outlines.set(d.id, { lines });
+  const previous = prev.outline;
+  writeObs(ctx, d.id, { ...(tree.snapshotId ? { snapshot: tree.snapshotId } : {}), delivered: true, outline: { lines } });
   const old = new Set(previous?.lines);
   const now = new Set(lines);
   const isDiff = Boolean(opts.diff && previous);
@@ -379,7 +367,7 @@ export function formatUiObservation(opts: FormatUiOptions): FormatUiResult {
     : lines;
   const body = `${isDiff ? 'Changes (removed lines cannot be targeted):\n' : ''}${shown.join('\n') || '(unchanged)'}`;
   const hash = outlineHash(`${stablePrefix}${tail}\n${body}`);
-  ctx.uiObs.set(d.id, { hash, count: obsCount });
+  writeObs(ctx, d.id, { hash });
 
   const head = `UI of ${d.name} via ${tree.source}; obs=#${obsCount} hash=${hash}; ${tail}`;
   const fullOut = `${head}${tree.snapshotId ? ` snapshot=${tree.snapshotId}` : ''}\n${body}`;

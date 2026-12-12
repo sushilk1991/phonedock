@@ -27,7 +27,7 @@ import { notesHint, registerNotesTools } from './tools-notes.ts';
 import { registerTraceTools } from './tools-trace.ts';
 import { registerProxyTools } from './tools-proxy.ts';
 import { registerPasscodeTools } from './tools-passcode.ts';
-import { formatUiObservation, humanNeeded, noteBatchDeviceWrite, resolveObserve, type FormatUiResult, type ObserveMode } from './ui-format.ts';
+import { formatUiObservation, humanNeeded, readObs, resolveObserve, writeObs, type FormatUiResult, type ObserveMode } from './ui-format.ts';
 export { humanNeeded };
 
 const VERSION = '0.10.0';
@@ -281,7 +281,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
   async function toDevice(d: Device, x: number, y: number, space?: 'image' | 'device'): Promise<[number, number]> {
     if (space === 'device') return [Math.round(x), Math.round(y)];
     const s = await scaleFor(d);
-    const off = ctx.offSpace?.get(d.id);
+    const off = readObs(ctx, d.id).offSpace;
     if (off) pendingNote.set(d.id, `Note: x/y are in the standard ${s.imageWidth}x${s.imageHeight} space, but your last screenshot of ${d.name} was ${off.width}x${off.height}. If you read (${Math.round(x)},${Math.round(y)}) off that smaller image, this went to the wrong place: use (${Math.round(x * off.factor)},${Math.round(y * off.factor)}) instead.`);
     else if (d.screen?.width && d.screen.height && s.deviceWidth && (d.screen.width > d.screen.height) !== (s.deviceWidth > s.deviceHeight)) {
       // the (cached) device list says the screen turned: ask the device itself before warning
@@ -297,16 +297,14 @@ export function createMcpServer(ctx: McpContext): McpServer {
     const ms = maxSize ?? DEFAULT_MAX_SIZE;
     const r = await c.screenshot(d.id, { format, maxSize: ms, quality: quality ?? (format === 'jpeg' ? 70 : undefined) });
     const std = spaceOf(d, { width: r.deviceWidth, height: r.deviceHeight }) ?? standardSpace(r.deviceWidth, r.deviceHeight);
-    noteBatchDeviceWrite(ctx, d.id);
-    ctx.offSpace ??= new Map();
     const same = Math.abs(r.imageWidth - std.imageWidth) <= 1 && Math.abs(r.imageHeight - std.imageHeight) <= 1;
     let line: string;
     if (same) {
-      ctx.offSpace.delete(d.id);
+      writeObs(ctx, d.id, { offSpace: undefined });
       line = `Image ${r.imageWidth}x${r.imageHeight} of ${d.name}; device ${r.deviceWidth}x${r.deviceHeight} (scale ${+std.scale.toFixed(4)}). Coordinates you pass to tap/swipe/long_press are pixels of this image (the standard space, the same as get_ui @(x,y)).`;
     } else {
       const factor = +(std.imageWidth / r.imageWidth).toFixed(4);
-      ctx.offSpace.set(d.id, { width: r.imageWidth, height: r.imageHeight, factor });
+      writeObs(ctx, d.id, { offSpace: { width: r.imageWidth, height: r.imageHeight, factor } });
       line = `Image ${r.imageWidth}x${r.imageHeight} of ${d.name} (device ${r.deviceWidth}x${r.deviceHeight}). Coordinates are NOT this image's pixels: tap/swipe/long_press use the standard ${std.imageWidth}x${std.imageHeight} space (the default screenshot size, the same as get_ui @(x,y)). To tap something you see in this image, multiply its x and y by ${factor} (or pass coordinate_space="device" with x and y multiplied by ${+(r.deviceWidth / r.imageWidth).toFixed(4)}).`;
     }
     return [{ type: 'image', data: r.data.toString('base64'), mimeType: r.mime }, text(line)];
@@ -746,8 +744,8 @@ export function createMcpServer(ctx: McpContext): McpServer {
       return act(d, msg, mode, a.settle_ms, 700, { report: tr?.expect, what: 'tap' }, { tree: tr?.ui, unavailable: tr?.observationUnavailable });
     }
     if (a.ref) {
-      const snapshotId = ctx.snapshots?.get(d.id);
-      if (!snapshotId && !ctx.deliveredTree?.has(d.id)) {
+      const { snapshot: snapshotId, delivered } = readObs(ctx, d.id);
+      if (!snapshotId && !delivered) {
         throw new Error(`No UI tree has been read for ${d.name} in this session: call get_ui (or an action with observe="ui") before tapping ref "${a.ref}".`);
       }
       const r = await c.tapRef(d.id, a.ref, { expect, ...uo, ...(snapshotId ? { snapshotId } : {}) }) as { expect?: ExpectReport; ui?: UiTree; observationUnavailable?: boolean; resolved?: { ref: string; x: number; y: number; coveredBy?: string; hidden?: boolean; keyboardHidden?: boolean; moved?: { from: { x: number; y: number } }; element?: { type?: string; text?: string; label?: string; id?: string } } };
