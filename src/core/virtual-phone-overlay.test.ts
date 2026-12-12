@@ -5,6 +5,7 @@ import { gunzipSync } from 'node:zlib';
 import { carrierById, generateIdentity } from './device-identity.ts';
 import { deviceProfileById } from './device-profiles.ts';
 import {
+  ABOUT_OVERLAY_NAME,
   EMULATOR_PACKAGES,
   defaultBatteryValues,
   gzipDeterministic,
@@ -158,6 +159,23 @@ test('overlay: stage 1 preserves HAL qemu props while stage 2 cleans them and se
     assert.ok(o.bootCompletedScript.includes(`pm uninstall --user 0 '${pkg}'`), `expected package hide for ${pkg}`);
   }
   assert.doesNotMatch(o.bootCompletedScript, /com\.android\.emulator\.radio\.config/, 'must not disable/remove radio config package');
+});
+
+test('overlay: Settings › About phone gets a real phone\'s title, not the image\'s "About emulated device" (#12)', () => {
+  for (const [profileId, carrierId] of [['pixel_8', 'ee_uk'], ['galaxy_s24', 'att_us']] as const) {
+    const profile = deviceProfileById(profileId)!;
+    const carrier = carrierById(carrierId)!;
+    const identity = generateIdentity(profile, { seed: FIXED_SEED, carrier: carrier.id, now: FIXED_NOW });
+    // Every option off: the title fix is part of the disguise itself, not an opt-in.
+    const o = renderDisguiseOverlay(profile, identity, carrier, { cutoutOverlay: false, hideEmulatorPackages: false });
+    // Fabricating an overlay needs root, so it must be in the root boot-completed script, then enabled for user 0.
+    assert.ok(o.bootCompletedScript.includes(
+      `cmd overlay fabricate --target com.android.settings --name ${ABOUT_OVERLAY_NAME} com.android.settings:string/about_settings 0x03 'About phone'`,
+    ), profileId);
+    assert.ok(o.bootCompletedScript.includes(`cmd overlay enable --user 0 com.android.shell:${ABOUT_OVERLAY_NAME}`), profileId);
+    assert.ok(o.bootCompletedScript.indexOf('overlay fabricate') < o.bootCompletedScript.indexOf('overlay enable --user 0 com.android.shell'), profileId);
+    assert.doesNotMatch(o.postFsDataScript, /overlay fabricate/, 'system_server is not up during post-fs-data');
+  }
 });
 
 test('overlay: omits unverified bootloader/baseband/host and honors Samsung S23 vendor freeze', () => {
