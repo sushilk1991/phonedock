@@ -9,7 +9,7 @@ import { PhoneDockApiError, type AlertActionInput, type Handoff, type SystemGest
 import { describePrompt } from '../core/prompts.ts';
 import type { Content, ToolKit, ToolResult } from './server.ts';
 import { toExpect } from './args.ts';
-import { commitObs, readObs, runStaged, writeObs, type ObsStage } from './ui-format.ts';
+import { OBS_FINALIZE, commitObs, readObs, runStaged, writeObs, type ObsStage } from './ui-format.ts';
 
 /** The one-line warning get_ui / screenshot add when a system prompt is on screen. */
 export function promptWarning(p: SystemPrompt): string {
@@ -226,30 +226,36 @@ export function registerExtraTools(k: ToolKit): void {
         await sleep(a.settle_ms);
       }
     });
-    if (!aborted()) {
-      // If another call delivered something for a device meanwhile, a suppressed/diffed observation here is shown in
-      // full instead, matching the state committed with it.
-      // Each swap replaces one whole content block of its own device's part, never matching text of another device.
-      const swaps = commitObs(k.ctx, delivered);
-      const swapIn = (cs: Content[], from: string, to: string): Content[] | undefined => {
-        const i = cs.findIndex((x) => x.type === 'text' && (x as { text: string }).text === from);
-        return i < 0 ? undefined : cs.map((x, j) => (j === i ? text(to) : x));
-      };
-      for (const { device, from, to } of swaps) {
-        const inStep = last && stepDevices.has(device) ? swapIn(last.content, from, to) : undefined;
-        if (inStep && last) { last = { ...last, content: inStep }; lines[lastLine] = lastHead + oneLine(last); continue; }
-        const inEnd = endDevice === device ? swapIn(endContent, from, to) : undefined;
-        if (inEnd) endContent.splice(0, endContent.length, ...inEnd);
+    // Commit and assemble the reply in a finalizer that the tool wrapper runs synchronously right after its await,
+    // exactly where a standalone call commits: no promise hop between committing and replying for either, so when
+    // replies race, the one sent last is also the one committed last (#7).
+    const finish = (): ToolResult => {
+      if (!aborted()) {
+        // If another call delivered something for a device meanwhile, a suppressed/diffed observation here is shown in
+        // full instead, matching the state committed with it.
+        // Each swap replaces one whole content block of its own device's part, never matching text of another device.
+        const swaps = commitObs(k.ctx, delivered);
+        const swapIn = (cs: Content[], from: string, to: string): Content[] | undefined => {
+          const i = cs.findIndex((x) => x.type === 'text' && (x as { text: string }).text === from);
+          return i < 0 ? undefined : cs.map((x, j) => (j === i ? text(to) : x));
+        };
+        for (const { device, from, to } of swaps) {
+          const inStep = last && stepDevices.has(device) ? swapIn(last.content, from, to) : undefined;
+          if (inStep && last) { last = { ...last, content: inStep }; lines[lastLine] = lastHead + oneLine(last); continue; }
+          const inEnd = endDevice === device ? swapIn(endContent, from, to) : undefined;
+          if (inEnd) endContent.splice(0, endContent.length, ...inEnd);
+        }
       }
-    }
-    const content: Content[] = [text(`Batch: ${ran}/${a.steps.length} step(s) run, ${failed} failed, ${secs(Date.now() - t0)}.\n${lines.join('\n')}`)];
-    if (last) {
-      const full = last.content.filter((x) => x.type === 'text').map((x) => (x as { text: string }).text).join('\n');
-      if (full.includes('\n') || full.length > 240) content.push(text(`Output of the last step:\n${full}`));
-      content.push(...last.content.filter((x) => x.type === 'image'));
-    }
-    content.push(...endContent);
-    return { content, isError: failed > 0 };
+      const content: Content[] = [text(`Batch: ${ran}/${a.steps.length} step(s) run, ${failed} failed, ${secs(Date.now() - t0)}.\n${lines.join('\n')}`)];
+      if (last) {
+        const full = last.content.filter((x) => x.type === 'text').map((x) => (x as { text: string }).text).join('\n');
+        if (full.includes('\n') || full.length > 240) content.push(text(`Output of the last step:\n${full}`));
+        content.push(...last.content.filter((x) => x.type === 'image'));
+      }
+      content.push(...endContent);
+      return { content, isError: failed > 0 };
+    };
+    return { content: [], [OBS_FINALIZE]: finish };
   });
 
   // ── human handoff ─────────────────────────────────────────────────────

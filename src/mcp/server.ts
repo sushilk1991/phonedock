@@ -27,7 +27,7 @@ import { notesHint, registerNotesTools } from './tools-notes.ts';
 import { registerTraceTools } from './tools-trace.ts';
 import { registerProxyTools } from './tools-proxy.ts';
 import { registerPasscodeTools } from './tools-passcode.ts';
-import { commitObs, formatUiObservation, humanNeeded, readObs, resolveObserve, runStaged, writeObs, type FormatUiResult, type ObsStage, type ObsSwap, type ObserveMode } from './ui-format.ts';
+import { OBS_FINALIZE, commitObs, formatUiObservation, humanNeeded, readObs, resolveObserve, runStaged, writeObs, type FormatUiResult, type ObsStage, type ObsSwap, type ObserveMode } from './ui-format.ts';
 export { humanNeeded };
 
 const VERSION = '0.10.0';
@@ -37,7 +37,7 @@ const RUNTIME_TOOLS = new Set(['list_devices', 'acquire_device', 'release_device
   'batch', 'launch_app', 'open_url', 'request_human', 'handle_alert', 'clipboard', 'get_request_result', 'audit_ui', 'device_environment']);
 
 type Content = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
-interface ToolResult { content: Content[]; isError?: boolean; [k: string]: unknown }
+interface ToolResult { content: Content[]; isError?: boolean; [OBS_FINALIZE]?: () => ToolResult; [k: string]: unknown }
 
 interface ScaleInfo { scale: number; imageWidth: number; imageHeight: number; deviceWidth: number; deviceHeight: number; maxSize: number }
 /** The MCP request context handed to tool handlers (progress token, cancellation, notifications). */
@@ -417,18 +417,18 @@ export function createMcpServer(ctx: McpContext): McpServer {
     server.registerTool(name, { title: meta.title, description, inputSchema: shape, annotations: meta }, (async (args: z.infer<z.ZodObject<S>>, extra: ToolExtra) => {
       const notes: string[] = [];
       let r: ToolResult;
-      // batch stages and commits its own steps. Every other call stages what it observes too, and commits it only
-      // when its reply is ready: a ref must never resolve against a tree this call is still capturing (or never
-      // returns), and a batch that finishes meanwhile must not leave its tree bound over the one this call shows (#7).
-      if (name === 'batch') {
-        try { r = await wakeScope.run(notes, () => fn(args, extra)); } catch (e) { r = errorResult(e); }
-        return withWakeNotes(r, notes);
-      }
-      const stage: ObsStage = new Map();
+      // Every call stages what it observes and commits it only when its reply is ready: a ref must never resolve
+      // against a tree a call is still capturing (or never returns), and of two calls replying around the same time,
+      // the one replying last must be the one committed last (#7). batch stages its own steps and returns a
+      // finalizer; a standalone call is staged here. Both commit synchronously right after this one await, with no
+      // promise hop before the reply goes back to the SDK.
+      const stage: ObsStage | undefined = name === 'batch' ? undefined : new Map();
       try {
-        r = await wakeScope.run(notes, () => runStaged(stage, () => fn(args, extra)));
+        r = await wakeScope.run(notes, () => (stage ? runStaged(stage, () => fn(args, extra)) : fn(args, extra)));
+        const finish = r[OBS_FINALIZE];
+        if (finish) r = finish();
         // A cancelled call's reply is discarded by the MCP SDK; a thrown one shows no observation: commit neither.
-        if (!extra?.signal?.aborted) r = withSwaps(r, commitObs(ctx, stage));
+        else if (stage && !extra?.signal?.aborted) r = withSwaps(r, commitObs(ctx, stage));
       } catch (e) { r = errorResult(e); }
       return withWakeNotes(r, notes);
     }) as never);

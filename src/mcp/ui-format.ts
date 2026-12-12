@@ -39,7 +39,7 @@ interface StagedDevice {
 }
 /** What the agent was last given for a device, as the session holds it: the suppression hash, the diff outline and
  *  the ref binding. A suppressed or diffed rendering is only true against exactly this; any change to it (a get_ui,
- *  or a wait_for(visible) that rebinds refs without touching the hash or outline) means it no longer is. */
+ *  or a wait_for(visible) that rebinds refs and clears the hash and outline) means it no longer is. */
 interface Baseline { hash: string; outline?: { lines: string[] }; snapshot?: string; delivered: boolean }
 function baselineOf(o: DeviceObs): Baseline {
   return { hash: o.hash ?? '', outline: o.outline, snapshot: o.snapshot, delivered: o.delivered };
@@ -47,6 +47,9 @@ function baselineOf(o: DeviceObs): Baseline {
 const sameBaseline = (a: Baseline, b: Baseline) =>
   a.hash === b.hash && a.outline === b.outline && a.snapshot === b.snapshot && a.delivered === b.delivered;
 const stageStore = new AsyncLocalStorage<ObsStage>();
+/** A tool result may carry this: a synchronous function the tool wrapper calls right after awaiting the handler, to
+ *  commit observations and build the real reply (batch uses it; see the wrapper in server.ts). */
+export const OBS_FINALIZE: unique symbol = Symbol('phonedock.obsFinalize');
 
 /** Run fn with its observation writes staged in `stage` (reads see the stage over the session). */
 export function runStaged<T>(stage: ObsStage, fn: () => Promise<T>): Promise<T> {
@@ -74,8 +77,8 @@ function applyObs(ctx: McpContext, id: string, p: Partial<DeviceObs>): void {
   if ('delivered' in p) { const set = ctx.deliveredTree ??= new Set(); if (p.delivered) set.add(id); else set.delete(id); }
 }
 
-/** Record what the agent is shown of a device: staged inside a batch step, straight into the session otherwise.
- *  A key present with `undefined` clears it. */
+/** Record what the agent is shown of a device: staged while a tool call (or batch step) runs, committed when its
+ *  reply is ready; straight into the session only outside any stage. A key present with `undefined` clears it. */
 export function writeObs(ctx: McpContext, id: string, patch: Partial<DeviceObs>): void {
   const stage = stageStore.getStore();
   if (!stage) { applyObs(ctx, id, patch); return; }

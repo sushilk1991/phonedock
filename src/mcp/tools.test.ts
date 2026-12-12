@@ -801,11 +801,15 @@ function stagingFake(initial: UiTree) {
     const scale = 2400 / (opts?.maxSize ?? 1024);
     return { data: Buffer.from([0xff, 0xd8, 0xff]), mime: 'image/jpeg', deviceWidth: 1080, deviceHeight: 2400, imageWidth: Math.round(1080 / scale), imageHeight: Math.round(2400 / scale), scale };
   };
-  // wait_for(visible "Delete") rebinds refs to its own snapshot (Delete's e8) without touching the hash or outline.
-  fake.waitFor = async () => ({
-    ok: true, until: 'visible', elapsedMs: 5, snapshotId: 'snap-wait', screen: { width: 1080, height: 2400 },
-    match: { ref: 'e8', type: 'Button', text: 'Delete', center: { x: 700, y: 940 }, bounds: { x: 600, y: 900, width: 200, height: 80 }, visible: true, score: 1 },
-  });
+  // wait_for(visible text) binds refs to its own snapshot (snap-wait), with e8 being the element it found.
+  fake.waitFor = async (_id: string, opts: { text?: string }) => {
+    const e = [...SAVE, ...DELETE].find((x) => x.text === opts.text) ?? DELETE[0];
+    const b = e.bounds!;
+    return {
+      ok: true, until: 'visible', elapsedMs: 5, snapshotId: 'snap-wait', screen: { width: 1080, height: 2400 },
+      match: { ref: e.ref, type: e.type, text: e.text, center: { x: b.x + b.width / 2, y: b.y + b.height / 2 }, bounds: b, visible: true, score: 1 },
+    };
+  };
   fake.tapRef = async (_id: string, ref: string, opts?: Record<string, unknown>) => {
     st.tapRefs.push(opts?.snapshotId as string | undefined);
     return { ok: true, delivery: 'sent', retrySafe: false, resolved: { ref, x: 200, y: 240 } };
@@ -1002,8 +1006,33 @@ test('a standalone observation commits when it replies: a batch that finishes me
       shotB.release();
       const rb = await b;
       assert.equal(rb.isError, false, rb.text);
+      if (kind === 'wait_for visible + image') assert.match(rb.text, /Visible after [\d.]+ s: e8 Button "Save"/, 'the wait found Save');
       await s.call('tap', { ref: 'e8' });
       assert.equal(st.tapRefs.at(-1), kind === 'tap observe=both' ? 'standalone-save' : 'snap-wait', `${kind}: B replied last`);
+    } finally { await s.close(); }
+  }
+});
+
+test('a batch and a standalone call released in the same turn: the binding is the one the last reply showed (#7)', async () => {
+  for (let run = 0; run < 3; run++) {
+    const { st, fake, arm } = stagingFake(tree('snap-start', SAVE));
+    const s = await connect(fake);
+    try {
+      st.current = tree('batch-save', SAVE);
+      const shot = arm('shot');                  // A: end observation rendered, paused in its screenshot
+      const a = s.call('batch', { steps: [{ tool: 'tap', args: { x: 1, y: 1 } }], observe_at_end: 'both', settle_ms: 0 });
+      await shot.isPaused;
+      st.current = tree('read-delete', DELETE);
+      const ui = arm('ui');                      // B: paused in its UI read
+      const b = s.call('get_ui');
+      await ui.isPaused;
+      const order: string[] = [];
+      const doneA = a.then(() => { order.push('batch-save'); });
+      const doneB = b.then(() => { order.push('read-delete'); });
+      shot.release(); ui.release();              // same turn, no await between
+      await Promise.all([doneA, doneB]);
+      await s.call('tap', { ref: 'e8' });
+      assert.equal(st.tapRefs.at(-1), order.at(-1), `run ${run}: replies ${order.join(' then ')}`);
     } finally { await s.close(); }
   }
 });
