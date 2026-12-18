@@ -20,7 +20,8 @@ export type Capability =
   | 'record' | 'crashes' | 'appData' | 'doubleTap' | 'pinch' | 'appearance' | 'settings'
   | 'trace'    // performance trace of one app (startTrace/stopTrace)
   | 'video'    // live H.264 video (Backend.video, GET /v1/devices/:id/video)
-  | 'unlock';  // unattended passcode/keyguard unlock (Backend.unlock, POST /v1/devices/:id/unlock)
+  | 'unlock'   // unattended passcode/keyguard unlock (Backend.unlock, POST /v1/devices/:id/unlock)
+  | 'touch';   // one live finger: down / move / up as they happen (Backend.touch), for a person dragging on the screen
 
 /** Current lock-screen / keyguard state for a device (additive; null = unknown). */
 export interface LockStateInfo {
@@ -279,7 +280,10 @@ export type InputAction =
   | { action: 'pinch'; x: number; y: number; scale: number; durationMs?: number } // scale <1 pinch in, >1 zoom out→in
   | { action: 'swipe'; x1: number; y1: number; x2: number; y2: number; durationMs?: number }
   | { action: 'type'; text: string; secret?: boolean }   // secret: the action log stores '•••' + length; replay skips it
-  | { action: 'key'; key: KeyName };
+  | { action: 'key'; key: KeyName }
+  // One live finger, sent as it moves (the app's screen while a person drags). Logged once, at `up`, as the tap,
+  // longPress or swipe it made. A finger left down with no event for TOUCH_IDLE_LIFT_MS is lifted.
+  | { action: 'touch'; phase: 'down' | 'move' | 'up'; x: number; y: number };
 
 export interface ExecResult { stdout: string; stderr: string; code: number }
 
@@ -661,6 +665,8 @@ export interface Backend {
   tap(nativeId: string, x: number, y: number): Promise<void>;
   longPress?(nativeId: string, x: number, y: number, durationMs: number): Promise<void>;
   swipe(nativeId: string, x1: number, y1: number, x2: number, y2: number, durationMs: number): Promise<void>;
+  /** One live finger (capability 'touch'): `down` puts it down (lifting one left down), `move` moves it, `up` lifts it. */
+  touch?(nativeId: string, phase: 'down' | 'move' | 'up', x: number, y: number): Promise<void>;
   type(nativeId: string, text: string, opts?: { secret?: boolean; beforeInput?: () => void }): Promise<void>;
   key(nativeId: string, key: KeyName): Promise<void>;
 

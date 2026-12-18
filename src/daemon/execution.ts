@@ -45,7 +45,7 @@ export function inputWasSent(id: string, owner: string, action: unknown): void {
   const s = storage.getStore();
   if (!s || s.deviceId !== id || (s.owner && s.owner !== owner)) return;
   const name = (action as { action?: string } | null)?.action ?? '';
-  if (/^(tap|doubleTap|longPress|swipe|drag|pinch|type|key|clipboard\.set|app\.launch|app\.terminate)$/.test(name)) s.sent = true;
+  if (/^(tap|doubleTap|longPress|swipe|touch|drag|pinch|type|key|clipboard\.set|app\.launch|app\.terminate)$/.test(name)) s.sent = true;
 }
 export function runInput<T>(scope: InputScope, fn: () => Promise<T>): Promise<T> {
   const previous = queues.get(scope.deviceId) ?? Promise.resolve();
@@ -60,7 +60,7 @@ export function runInput<T>(scope: InputScope, fn: () => Promise<T>): Promise<T>
 
 // Shell calls inside fill include both reads and writes. Fence them, but let the input action log account for
 // their actual writes. Every normal input method acknowledges delivery itself, before any diagnostic logging.
-const MUTATIONS = new Set(['tap', 'doubleTap', 'longPress', 'swipe', 'drag', 'pinch', 'type', 'key', 'hideKeyboard',
+const MUTATIONS = new Set(['tap', 'doubleTap', 'longPress', 'swipe', 'touch', 'drag', 'pinch', 'type', 'key', 'hideKeyboard',
   'installApp', 'uninstallApp', 'launchApp', 'terminateApp', 'openUrl', 'clipboardSet', 'setLocation',
   'pushNotification', 'rotate', 'setAppearance', 'setSettings', 'resetSettings', 'importAppData', 'shell']);
 export function guardedBackendCall<T>(backend: string, method: PropertyKey, args: unknown[], fn: () => T): T {

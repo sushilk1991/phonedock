@@ -7,6 +7,10 @@ struct ScreenInputHandlers {
     var tap: (CGPoint) -> Void = { _ in }
     var swipe: (CGPoint, CGPoint, Int) -> Void = { _, _, _ in }
     var pinch: (CGPoint, Double, Int) -> Void = { _, _, _ in }
+    var longPress: (CGPoint, Int) -> Void = { _, _ in }
+    /// One live finger ("down" / "move" / "up"), sent as the mouse moves; false = it didn't reach the device (the
+    /// gesture is dropped). nil: the device can't take live touches, so gestures go as tap/longPress/swipe on mouse up.
+    var touch: ((String, CGPoint) async -> Bool)? = nil
     var type: (String) -> Void = { _ in }
     var paste: (String) -> Void = { _ in }
     var pasteTooLarge: (Int) -> Void = { _ in }
@@ -15,6 +19,38 @@ struct ScreenInputHandlers {
     var dropFile: (URL) -> Void = { _ in }
     /// A file is being dragged over the screen (drives the "Drop to Install" overlay).
     var dropTargeted: (Bool) -> Void = { _ in }
+}
+
+/// Sends a live finger's events in order, one request at a time. Moves that pile up while one is in flight are merged
+/// into the newest (the finger is where the mouse is now, not where it was), so a slow link drops moves, never lags.
+@MainActor final class LiveTouchQueue {
+    private var pending: [(String, CGPoint)] = []
+    private var running = false
+    private var failed = false
+    var send: ((String, CGPoint) async -> Bool)?
+
+    func push(_ phase: String, _ p: CGPoint) {
+        if phase == "down" { failed = false }
+        if failed { return }
+        if phase == "move", let last = pending.last, last.0 == "move" { pending[pending.count - 1] = (phase, p) }
+        else { pending.append((phase, p)) }
+        guard !running else { return }
+        running = true
+        Task { @MainActor in
+            while !self.pending.isEmpty {
+                let (ph, pt) = self.pending.removeFirst()
+                guard let send = self.send else { break }
+                if !(await send(ph, pt)) {
+                    // Drop the rest of this gesture, but still lift the finger if it went down.
+                    self.failed = true
+                    let lifting = ph != "up" && ph != "down"
+                    self.pending.removeAll()
+                    if lifting { _ = await send("up", pt) }
+                }
+            }
+            self.running = false
+        }
+    }
 }
 
 /// NSView that shows the latest frame (aspect-fit) and translates mouse/keyboard into device input.
@@ -36,6 +72,10 @@ final class DeviceScreenNSView: NSView {
 
     private var downPoint: CGPoint?
     private var downTime: Date?
+    private let liveTouch = LiveTouchQueue()
+    private var liveDown = false
+    /// Without live touch: a click held this long without moving is a long press.
+    private static let longPressMs = 450
     private var scrollAccum = CGSize.zero
     private var scrollAnchor: CGPoint?
     private var scrollWork: DispatchWorkItem?
@@ -93,14 +133,33 @@ final class DeviceScreenNSView: NSView {
     override func mouseDown(with e: NSEvent) {
         window?.makeFirstResponder(self)
         downPoint = local(e); downTime = Date()
+        if let send = handlers.touch {
+            // Live: the phone's finger goes down now and follows the mouse, so holds and drags happen as you do them.
+            liveTouch.send = send
+            liveDown = true
+            liveTouch.push("down", toDevice(downPoint!))
+        }
+    }
+
+    override func mouseDragged(with e: NSEvent) {
+        guard liveDown else { return }
+        liveTouch.push("move", toDevice(local(e)))
     }
 
     override func mouseUp(with e: NSEvent) {
+        if liveDown {
+            liveDown = false; downPoint = nil
+            liveTouch.push("up", toDevice(local(e)))
+            return
+        }
         guard let start = downPoint, let t0 = downTime else { return }
         let end = local(e)
         downPoint = nil
         let dist = hypot(end.x - start.x, end.y - start.y)
-        if dist < 6 {
+        let heldMs = Int(Date().timeIntervalSince(t0) * 1000)
+        if dist < 6 && heldMs >= Self.longPressMs {
+            handlers.longPress(toDevice(start), min(10_000, heldMs))
+        } else if dist < 6 {
             handlers.tap(toDevice(start))
         } else {
             let ms = max(80, min(3000, Int(Date().timeIntervalSince(t0) * 1000)))

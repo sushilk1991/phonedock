@@ -305,7 +305,7 @@ enum DisplayText {
     /// One line for Info › Advanced › Supports.
     static func supports(_ caps: [String]) -> String? {
         let order: [(Set<String>, String)] = [
-            (["screenshot", "stream"], "screen"), (["tap", "swipe", "type", "key", "longPress", "doubleTap", "pinch"], "touch and keys"),
+            (["screenshot", "stream"], "screen"), (["tap", "swipe", "type", "key", "longPress", "doubleTap", "pinch", "touch"], "touch and keys"),
             (["uiTree"], "UI tree"), (["ocr"], "text recognition"), (["apps", "install", "launch"], "apps"),
             (["record"], "recording"), (["logs"], "logs"), (["crashes"], "crash reports"), (["snapshot"], "snapshots"),
             (["clone"], "cloning"), (["rotate"], "rotation"), (["location"], "location"), (["openUrl"], "links"),

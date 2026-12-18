@@ -47,6 +47,8 @@ import org.xmlpull.v1.XmlPullParser;
  *        display: type, layer, focus, bounds, package, title, the index of its dumped root, a few texts).
  *    in <seq> <verb> <args…>     → "PDIN <seq> <sent|notsent|unknown> <ms> [detail]\n". Input injected through
  *        the input manager (UiAutomation if refused), each command exactly once: tap x y | dtap x y | press x y ms | swipe x1 y1 x2 y2 ms holdMs |
+ *        down x y | move x y | up x y (one live finger, as a person drags it: a DOWN while one is down lifts that one first;
+ *        an UP with none down is notsent) |
  *        key <KEYCODE_…|number> | text <base64 utf-8> (characters the virtual keyboard map can type; else notsent).
  *        notsent = nothing was injected; unknown = an injection failed after the first was attempted.
  *    Dumps and inputs run on separate threads (an input never waits behind a dump's quiet wait); replies to inputs
@@ -512,6 +514,9 @@ public final class Helper {
         case "dtap": { float x = f(a, 3), y = f(a, 4); tapAt(s, x, y); SystemClock.sleep(80); tapAt(s, x, y); break; }
         case "press": { float x = f(a, 3), y = f(a, 4); long ms = (long) f(a, 5); press(s, x, y, ms); break; }
         case "swipe": { swipe(s, f(a, 3), f(a, 4), f(a, 5), f(a, 6), (long) f(a, 7), a.length > 8 ? (long) f(a, 8) : 0); break; }
+        case "down": { float x = f(a, 3), y = f(a, 4); fingerDown(s, x, y); break; }
+        case "move": { float x = f(a, 3), y = f(a, 4); if (finger < 0) detail = "no finger down"; else { fingerX = x; fingerY = y; inject(s, touch(finger, MotionEvent.ACTION_MOVE, x, y), false); } break; }
+        case "up": { float x = f(a, 3), y = f(a, 4); if (finger < 0) detail = "no finger down"; else { long d = finger; finger = -1; inject(s, touch(d, MotionEvent.ACTION_UP, x, y)); } break; }
         case "key": {
           int code = keyCode(a.length > 3 ? a[3] : "");
           if (code <= 0) { detail = "unknown key"; break; }
@@ -567,6 +572,17 @@ public final class Helper {
     MotionEvent e = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, action == MotionEvent.ACTION_UP ? 0f : 1f, 1f, 0, 1f, 1f, 0, 0);
     e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
     return e;
+  }
+
+  /** The DOWN time of the live finger (`down`/`move`/`up`), -1 when none is down. Only the input thread touches it. */
+  private static long finger = -1;
+  private static float fingerX, fingerY;
+
+  /** Puts the live finger down (lifting one left down first, so the app never sees two DOWNs in a row). */
+  private static void fingerDown(Sent s, float x, float y) throws Exception {
+    if (finger >= 0) { Sent ignore = new Sent(); inject(ignore, touch(finger, MotionEvent.ACTION_UP, fingerX, fingerY)); finger = -1; }
+    long down = SystemClock.uptimeMillis();
+    if (inject(s, touch(down, MotionEvent.ACTION_DOWN, x, y))) { finger = down; fingerX = x; fingerY = y; }
   }
 
   /** DOWN then UP at once, like `input tap`. The UP goes out even when the DOWN failed, so no finger stays down. */

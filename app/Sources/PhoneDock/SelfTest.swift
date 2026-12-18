@@ -51,6 +51,7 @@ enum Clipboard {
 ///   {"op":"wait","ms":500}
 ///   {"op":"tap","x":540,"y":1200}                       device pixels → mapped to a click on the live screen
 ///   {"op":"drag","x1":540,"y1":1800,"x2":540,"y2":600,"ms":300}
+///   {"op":"hold","x":540,"y":1200,"ms":1200}           press on the live screen, keep still, release (a long press)
 ///   {"op":"type","text":"hello"}   {"op":"key","keyCode":36}
 ///   {"op":"button","title":"Take Over"}                 synthesized click at an NSButton / AX element's frame
 ///                                                       (searches an attached sheet first, then the window)
@@ -767,6 +768,14 @@ enum SelfTest {
                 w.sendEvent(mouse(.leftMouseDragged, w, CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)))
             }
             w.sendEvent(mouse(.leftMouseUp, w, b))
+        case "hold":
+            guard let v = await screen() else { fail("#\(i) hold FAIL no device screen"); return }
+            let a = windowPoint(v, CGPoint(x: num(s, "x"), y: num(s, "y")))
+            let ms = max(50, num(s, "ms"))
+            log("#\(i) hold window \(a) for \(Int(ms))ms")
+            w.sendEvent(mouse(.leftMouseDown, w, a))
+            try? await Task.sleep(nanoseconds: UInt64(ms * 1_000_000))
+            w.sendEvent(mouse(.leftMouseUp, w, a))
         case "type":
             let text = s["text"] as? String ?? ""
             let kw = keyTarget(w)

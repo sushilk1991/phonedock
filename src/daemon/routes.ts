@@ -1,4 +1,5 @@
 // All /v1 routes (see docs/API.md).
+import { inputWasSent } from './execution.ts';
 import { createWriteStream, existsSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -559,8 +560,54 @@ async function clearImeOver(b: Backend, nid: string, x: number, y: number): Prom
   if (!f || !(x >= f.x && y >= f.y && x < f.x + f.width && y < f.y + f.height)) return false;
   try { await b.hideKeyboard(nid); return true; } catch { return false; }
 }
+// ── live touch ─────────────────────────────────────────────────────────────
+/** A finger left down this long with no event (the app quit mid-drag) is lifted, so the phone never keeps a stuck touch. */
+export const TOUCH_IDLE_LIFT_MS = 30_000;
+interface Finger { x0: number; y0: number; x: number; y: number; t0: number; timer?: NodeJS.Timeout }
+const fingers = new Map<string, Finger>();
+/** What a finished live gesture was, for the action log (Activity, `flow save`): a tap, a long press or a swipe. */
+export function gestureOf(f: { x0: number; y0: number; x: number; y: number; t0: number }, now: number): InputAction {
+  const ms = Math.max(1, Math.round(now - f.t0));
+  if (Math.hypot(f.x - f.x0, f.y - f.y0) < 24) return ms >= 450 ? { action: 'longPress', x: f.x0, y: f.y0, durationMs: ms } : { action: 'tap', x: f.x0, y: f.y0 };
+  return { action: 'swipe', x1: f.x0, y1: f.y0, x2: f.x, y2: f.y, durationMs: ms };
+}
+async function runTouch(id: string, b: Backend, nid: string, a: Extract<InputAction, { action: 'touch' }>): Promise<InputAction | undefined> {
+  if (!['down', 'move', 'up'].includes(a.phase)) throw badRequest('touch needs phase down | move | up');
+  if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) throw badRequest('touch needs x,y');
+  const send = need(b, 'touch', 'live touch');
+  const prev = fingers.get(id);
+  if (prev?.timer) clearTimeout(prev.timer);
+  if (a.phase === 'down') {
+    const f: Finger = { x0: a.x, y0: a.y, x: a.x, y: a.y, t0: Date.now() };
+    fingers.set(id, f);
+    await send(nid, 'down', a.x, a.y);
+  } else if (a.phase === 'move') {
+    if (prev) { prev.x = a.x; prev.y = a.y; }
+    await send(nid, 'move', a.x, a.y);
+  } else {
+    fingers.delete(id);
+    await send(nid, 'up', a.x, a.y);
+    if (prev) { prev.x = a.x; prev.y = a.y; return gestureOf(prev, Date.now()); }
+    return undefined;
+  }
+  const f = fingers.get(id);
+  if (f) {
+    f.timer = setTimeout(() => {
+      if (fingers.get(id) !== f) return;
+      fingers.delete(id);
+      void send(nid, 'up', f.x, f.y).catch(() => undefined);
+    }, TOUCH_IDLE_LIFT_MS);
+    f.timer.unref?.();
+  }
+  return undefined;
+}
+
 export async function runAction(id: string, b: Backend, nid: string, a: InputAction): Promise<Record<string, unknown> | undefined> {
   switch (a.action) {
+    case 'touch': {
+      const g = await runTouch(id, b, nid, a);
+      return g ? { gesture: g } : undefined;
+    }
     case 'tap': {
       if ('ref' in a && a.ref) {
         // The element the ref names, found again on the screen as it is now (refcheck.ts): tapped where it is, or
@@ -609,7 +656,7 @@ export async function runAction(id: string, b: Backend, nid: string, a: InputAct
       if (/^(lock|power|keycode_sleep|keycode_power)$/i.test(String(a.key))) maybePasscodeManager()?.invalidateLockCache(id);
       return undefined;
     default:
-      throw badRequest(`Unknown action "${(a as { action?: string }).action}"`, ['tap | longPress | doubleTap | pinch | swipe | type | key']);
+      throw badRequest(`Unknown action "${(a as { action?: string }).action}"`, ['tap | longPress | doubleTap | pinch | swipe | type | key | touch']);
   }
 }
 /** What a tap was aimed at, for Activity: `label` (the element, when known) and `where` (a coarse place, "near the top
@@ -641,6 +688,14 @@ r.post('/v1/devices/:id/input', inputRoute(async (c) => {
   const resolved: unknown[] = [];
   for (const a of actions) {
     const res = await runAction(id, b, nid, a);
+    if (a.action === 'touch') {
+      // Down and moves are not logged (dozens a second); the finished gesture is, as the tap/longPress/swipe it was.
+      resolved.push(null);
+      const g = res?.gesture as InputAction | undefined;
+      if (g) logAction(id, c.owner, g, { live: true, ...(await pointInWords(id, g, undefined)) });
+      else inputWasSent(id, c.owner, a);
+      continue;
+    }
     resolved.push(res ?? null);
     logAction(id, c.owner, a, { ...(res ? { resolved: res } : {}), ...(await pointInWords(id, a, res)) });
     if ((a as { delayMs?: number }).delayMs) await sleep(Math.min(10_000, (a as { delayMs?: number }).delayMs!));

@@ -242,6 +242,7 @@ export const backend: Backend & {
   async tap(s, x, y) { await A.tap(await requireOnline(s), x, y); },
   async longPress(s, x, y, ms) { await A.longPress(await requireOnline(s), x, y, ms); },
   async swipe(s, x1, y1, x2, y2, ms) { await A.swipe(await requireOnline(s), x1, y1, x2, y2, ms); },
+  async touch(s, phase, x, y) { await A.touch(await requireOnline(s), phase, x, y); },
   async type(s, t) { await A.typeText(await requireOnline(s), t); },
   async key(s, k) { await A.key(await requireOnline(s), k); },
   async installApp(s, p) { return A.installApp(await requireOnline(s), p); },

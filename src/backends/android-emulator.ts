@@ -768,6 +768,7 @@ export const backend: Backend & { runningSerial(name: string): Promise<string | 
   async tap(name, x, y) { await A.tap(await requireSerial(name), x, y); },
   async longPress(name, x, y, ms) { await A.longPress(await requireSerial(name), x, y, ms); },
   async swipe(name, x1, y1, x2, y2, ms) { await A.swipe(await requireSerial(name), x1, y1, x2, y2, ms); },
+  async touch(name, phase, x, y) { await A.touch(await requireSerial(name), phase, x, y); },
   async type(name, text) { await A.typeText(await requireSerial(name), text); },
   async key(name, k) { await A.key(await requireSerial(name), k); },
   async installApp(name, path) { return A.installApp(await requireSerial(name), path); },

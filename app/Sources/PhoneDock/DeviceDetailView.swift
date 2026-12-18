@@ -420,6 +420,16 @@ private struct LiveScreen: View {
                 }
             }
         }
+        // Live touch: awaited one at a time by the screen's queue, so a down, its moves and its up arrive in order.
+        let touch: ((String, CGPoint) async -> Bool)? = d.caps.contains("touch") ? { phase, p in
+            guard let c = model.client else { return false }
+            do { try await c.input(d.id, ["action": "touch", "phase": phase, "x": Int(p.x), "y": Int(p.y)]); return true }
+            catch {
+                model.fail("That didn’t reach \(d.name)", error, device: d)
+                if let e = error as? APIError, e.code == "lease_conflict" || e.status == 409 { await model.refresh() }
+                return false
+            }
+        } : nil
         return ScreenInputHandlers(
             tap: { p in send(["action": "tap", "x": Int(p.x), "y": Int(p.y)]) },
             swipe: { a, b, ms in send(["action": "swipe", "x1": Int(a.x), "y1": Int(a.y), "x2": Int(b.x), "y2": Int(b.y), "durationMs": ms]) },
@@ -427,6 +437,8 @@ private struct LiveScreen: View {
                 guard d.can("pinch") else { return }
                 send(["action": "pinch", "x": Int(p.x), "y": Int(p.y), "scale": scale, "durationMs": ms])
             },
+            longPress: { p, ms in send(["action": "longPress", "x": Int(p.x), "y": Int(p.y), "durationMs": ms]) },
+            touch: touch,
             // While an agent's help request is open, what the person types is usually a password, code or card
             // number: send it as secret, so Activity, the action log and saved flows show ••• instead of the text.
             type: { t in send(["action": "type", "text": t, "secret": model.pendingHandoff(for: d.id) != nil]) },

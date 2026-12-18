@@ -69,7 +69,7 @@ export function shQuote(s: string): string { return `'${s.replace(/'/g, `'\\''`)
 
 export const ANDROID_CAPS: Capability[] = [
   'screenshot', 'stream', 'uiTree', 'tap', 'longPress', 'swipe', 'type', 'key', 'install', 'apps', 'launch',
-  'openUrl', 'shell', 'files', 'logs', 'rotate', 'window', 'doubleTap', 'record', 'crashes', 'appData', 'appearance', 'settings', 'trace', 'video', 'unlock',
+  'openUrl', 'shell', 'files', 'logs', 'rotate', 'window', 'doubleTap', 'record', 'crashes', 'appData', 'appearance', 'settings', 'trace', 'video', 'unlock', 'touch',
 ];
 
 // Read the same overlay that Android Settings uses, including vendor overrides.
@@ -434,6 +434,16 @@ export async function longPress(serial: string, x: number, y: number, ms: number
   finite(x, y);
   const d = rnd(ms || 800);
   await sendInput(serial, `press ${rnd(x)} ${rnd(y)} ${d}`, () => adbInput(serial, ['shell', 'input', 'swipe', rnd(x), rnd(y), rnd(x), rnd(y), d], 'long press'), 'long press', (ms || 800) + 15_000);
+}
+/** One live finger. Through the helper (one write per event, ~1 ms on the device); else `input motionevent` (Android
+ *  11+, a new adb shell per event, so a fast drag sends fewer moves). A move or up with no finger down is ignored. */
+export async function touch(serial: string, phase: 'down' | 'move' | 'up', x: number, y: number) {
+  finite(x, y);
+  const P = phase.toUpperCase();
+  await sendInput(serial, `${phase} ${rnd(x)} ${rnd(y)}`, async () => {
+    const r = await adb(serial, ['shell', `input motionevent ${P} ${rnd(x)} ${rnd(y)}`], { allowFail: true });
+    if (r.code !== 0) throw new PhoneDockError('This phone can’t take live touches', 'not_supported', 501, ['Tap, long press and swipe still work.'], `input motionevent ${P}: ${(r.stderr || r.stdout).trim().slice(0, 200)}`, phase === 'down' ? 'not_sent' : 'unknown');
+  }, 'touch');
 }
 // eslint-disable-next-line no-control-regex
 const KEY_TYPEABLE = /^[\x20-\x7e\n]*$/;
