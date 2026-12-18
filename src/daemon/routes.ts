@@ -41,7 +41,7 @@ import {
 import { ownershipChangeListeners } from './execution.ts';
 ownershipChangeListeners.add(cancelLocationRouteOnOwnershipChange);
 
-export const VERSION = '0.10.1';
+export const VERSION = '0.10.2';
 const startedAt = Date.now();
 export const router = new Router();
 const r = router;
