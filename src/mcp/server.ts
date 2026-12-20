@@ -30,7 +30,7 @@ import { registerPasscodeTools } from './tools-passcode.ts';
 import { OBS_FINALIZE, commitObs, formatUiObservation, humanNeeded, readObs, resolveObserve, runStaged, writeObs, type FormatUiResult, type ObsStage, type ObsSwap, type ObserveMode } from './ui-format.ts';
 export { humanNeeded };
 
-const VERSION = '0.10.2';
+const VERSION = '0.10.3';
 const DEFAULT_MAX_SIZE = 1024;
 const RUNTIME_TOOLS = new Set(['list_devices', 'acquire_device', 'release_device', 'get_ui', 'screenshot', 'tap',
   'swipe', 'type_text', 'fill', 'press_key', 'scroll_to', 'go_back', 'system_gesture', 'hide_keyboard', 'wait_for',
