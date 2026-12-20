@@ -20,6 +20,10 @@ export const GLOBAL_ALIAS: Record<string, string> = { o: 'output', n: 'lines', h
 
 const camel = (s: string) => s.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
 
+// A bare clipboard --set reads stdin, so keep trailing options such as --json. Other
+// dash-prefixed arguments (e.g. a Markdown list) are text. --set=TEXT is unambiguous.
+const clipboardOption = /^(?:--|-[hjq]|--(?:get|set|help|json|quiet|owner|url|token|(?:no-)?auto-start-daemon)(?:=.*)?)$/s;
+
 export function parseArgs(argv: string[], spec: ParseSpec = {}): ParsedArgs {
   const bool = new Set([...(spec.boolean ?? GLOBAL_BOOLEAN)]);
   const alias = spec.alias ?? GLOBAL_ALIAS;
@@ -35,6 +39,8 @@ export function parseArgs(argv: string[], spec: ParseSpec = {}): ParsedArgs {
       if (val === undefined && name.startsWith('no-') && !bool.has(name)) { out.flags[camel(name.slice(3))] = false; continue; }
       if (val === undefined) {
         if (bool.has(name)) val = true;
+        else if (name === 'set' && (out.positionals[0] === 'clipboard' || out.positionals[0] === 'clip')
+          && i + 1 < argv.length && !clipboardOption.test(argv[i + 1])) val = argv[++i];
         else if (i + 1 < argv.length && (VALUE_FLAGS.has(name) || !argv[i + 1].startsWith('-') || /^-\.?\d/.test(argv[i + 1]))) val = argv[++i];
         else val = true;
       }

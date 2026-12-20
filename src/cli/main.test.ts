@@ -1,9 +1,10 @@
 // CLI output for leases and handoffs: the devices table and lease_conflict hints.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PhoneDockApiError } from '../sdk/client.ts';
+import { Readable } from 'node:stream';
+import { PhoneDockApiError, PhoneDockClient } from '../sdk/client.ts';
 import type { Device } from '../sdk/client.ts';
-import { cliDetail, cliHints, devicesTable, humanCell, leaseCell, parseLaunchFlags, parseSpec } from './main.ts';
+import { cliDetail, cliHints, devicesTable, humanCell, leaseCell, parseLaunchFlags, parseSpec, run } from './main.ts';
 import { parseArgs } from './args.ts';
 
 const base = { id: 'android-emulator:pdtest-a', name: 'pdtest-a', backend: 'android-emulator', platform: 'android', kind: 'emulator', state: 'running', managed: true } as unknown as Device;
@@ -40,6 +41,33 @@ test('lease_conflict hints: never raw routes; a person → handoff request; an a
   assert.ok(rm.includes('To delete it anyway: phonedock rm android-emulator:pdtest-a --force'), String(rm));
   assert.ok(!rm.some((h) => h.includes('phonedock lease')), String(rm));
   assert.doesNotMatch(cliDetail(conflict('cli:other', []).detail) ?? '', /\/v1\//);
+});
+
+test('clipboard --set keeps dash-prefixed text and still accepts stdin before other options', () => {
+  const clip = (...args: string[]) => parseArgs(['clipboard', 'pdtest-a', '--set', ...args]).flags;
+  for (const text of ['- "two words" 🍣\n- second\n', '--example', '---', '-x', '']) {
+    assert.deepEqual(clip(text, '--json'), { set: text, json: true });
+  }
+  assert.deepEqual(clip(), { set: true });
+  assert.deepEqual(clip('--json', '--owner', 'test'), { set: true, json: true, owner: 'test' });
+  assert.deepEqual(clip('--get'), { set: true, get: true });
+  assert.deepEqual(parseArgs(['clip', 'pdtest-a', '--set=--json']).flags, { set: '--json' });
+});
+
+test('clip --set writes literal text, and only clears on explicit empty text', async (t) => {
+  t.mock.method(PhoneDockClient.prototype, 'resolveDevice', async () => base);
+  const writes: string[] = [];
+  t.mock.method(PhoneDockClient.prototype, 'setClipboard', async (_id: string, text: string) => {
+    writes.push(text);
+    return { ok: true, length: text.length };
+  });
+  t.mock.getter(process, 'stdin', () => Readable.from([]));
+  const set = (...args: string[]) => run(['clip', base.name, '--set', ...args]);
+  await set('- first\n- second');
+  await set('--', '-q');
+  await assert.rejects(set('-q'), /No clipboard text on stdin/);
+  await set('');
+  assert.deepEqual(writes, ['- first\n- second', '-q', '']);
 });
 
 test('parseSpec: --disguise, --carrier and --seed populate spec.options.disguise additively', () => {

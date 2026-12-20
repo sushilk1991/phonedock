@@ -66,7 +66,8 @@ System:     shell <id> -- <cmd…> | push <id> <local> <remote> | pull <id> <rem
             rotate <id> portrait|landscape
             notify <id> <appId> '<json payload>' | appearance <id> [dark|light]   (no mode: show the current one)
             settings <id> [key=value ...] | settings <id> --reset
-            clipboard <id> [--get | --set TEXT]   (prints the text as is; --set with no TEXT reads it from stdin)
+            clipboard <id> [--get | --set TEXT]   (prints the text as is, --set alone reads nonempty stdin)
+              Use --set=TEXT for literal flags like --json, or --set "" to clear the clipboard.
             ${PROXY_USAGE}
               Saved HTTP/SOCKS5 proxies (0600 store; pass "-" for URL to read from stdin). Applies live on Android.
             ${PASSCODE_USAGE}
@@ -983,12 +984,14 @@ export async function run(argv: string[]): Promise<number> {
     }
     case 'clipboard': case 'clip': {
       const d = await dev();
-      if (p.length > 2) usage('clipboard <id> [--get | --set TEXT]: quote the text (--set "two words"), or pipe it in with --set alone');
-      const set = a.flags.set;
+      if (p.length > 2 || a.rest.length > 1 || (a.rest.length && a.flags.set !== true))
+        usage('clipboard <id> [--get | --set TEXT]: quote the text (--set "two words"), or pipe it in with --set alone');
+      const set = a.rest.at(0) ?? a.flags.set;
       if (set !== undefined && set !== false) {
         if (a.flags.get === true) usage('clipboard takes --get or --set, not both');
         if (set === true && process.stdin.isTTY) usage('--set needs TEXT, or the text piped in on stdin');
         const text = typeof set === 'string' ? set : await readStdin();
+        if (set === true && !text) usage('No clipboard text on stdin. Use --set "" to clear the clipboard.');
         const r = await c.setClipboard(d.id, text);
         out(r, () => `${d.name}: clipboard set (${r.length} character${r.length === 1 ? '' : 's'})`);
         return 0;
