@@ -276,7 +276,8 @@ test('its own emulator whose console doesn’t say its path: a stop waits for it
   sdk.set({ pathKO: [] });
   await backend.shutdown!(NAME);                            // once its console says, the stop goes ahead
   assert.equal(serialOf(), undefined);
-  sdk.set({ avdPaths: { 'pdtest-noavd': '/opt/elsewhere/pdtest-noavd.avd' } });   // in neither AVD folder
+  // In neither AVD folder. No exit save: the fake can't write there, and would die before it stops the emulator.
+  sdk.set({ avdPaths: { 'pdtest-noavd': '/opt/elsewhere/pdtest-noavd.avd' }, exitSave: false });
   const c = spawn(join(sdk.root, 'emulator', 'emulator'), ['-avd', 'pdtest-noavd', '-port', '5576', '-no-window'], { stdio: 'ignore', env: { ...process.env, ANDROID_AVD_HOME: AVD_HOME } });
   others.push(c);
   await until(() => !!sdk.state().emulators['emulator-5576']);
