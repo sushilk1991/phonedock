@@ -14,7 +14,7 @@ import { describePrompt, detectPrompt } from '../core/prompts.ts';
 import { uiTreeHash } from '../core/ui-hash.ts';
 import {
   acquireLease, backends, checkLease, clearLaunchSecrets, getBackend, getDevice, getJob, getLease, invalidateDevices, listDevices, listJobs,
-  loadFailures, logAction, readActions, record, releaseLease, rememberLaunchSecrets, removeRecord, sharedStream, sharedVideo, splitId, sseClients, startJob,
+  hasListener, listenTo, loadFailures, logAction, readActions, record, releaseLease, rememberLaunchSecrets, removeRecord, sharedStream, sharedVideo, splitId, sseClients, startJob,
   stopStreamsFor, restartStreamsFor, withTransition, dropLeaseOnStop, streamStats, uiCache, upsertRecord, pollDevices, withTimeout, stopRecordingFor, fallbackFrame, waitForStreamFrame, type Job,
   assertDeviceAllowed, assertNameAllowed, assertPhysicalAllowed, touchLease, noteScreen, inventoryStatus,
 } from './core.ts';
@@ -29,6 +29,7 @@ import { readUiTree } from './find.ts';
 import { recheckRef, resolveRef } from './refcheck.ts';
 import { ocrUiTree, warmOcr } from '../core/ocr.ts';
 import { inputRoute } from './delivery.ts';
+import { audioMessage, encodeAudioPacket, AUDIO_CONTENT_TYPE, AUDIO_MSG } from '../core/audio.ts';
 import { encodeVideoPacket, pingMessage, stillMessage, videoHeader, VIDEO_CONTENT_TYPE, VIDEO_MSG, type VideoSink } from '../core/video.ts';
 import { finishExpect, prepareExpect } from './expect.ts';
 import { requestResult } from './requests.ts';
@@ -319,7 +320,7 @@ r.post('/v1/devices/:id/window', async (c) => {
   const open = need(b, 'openWindow', 'native window');
   // A sleeping phone wakes with its own window, as a stopped one boots with it (no scrcpy needed).
   if (await ensureAwake(id, c.owner, undefined, { headless: false })) return { ok: true };
-  await open(nid);
+  await open(nid, { silent: hasListener(id) });   // scrcpy would play the same sound a second time
   const opened = await getDevice(id, true).catch(() => undefined);
   if (opened) await proxyManager().reapplyDevice(opened).catch(() => undefined);
   return { ok: true };
@@ -499,6 +500,31 @@ r.get('/v1/devices/:id/video', async (c) => {
     void v.still.then((s) => { if (s && open && !sawFrame) write(stillMessage(s.data, s.at)); });
   }, VIDEO_STILL_MS);
   if (v.ended) onEnd(v.err);
+  return HANDLED;
+});
+
+// Live audio (docs/API.md "Live audio"): what the device plays, as framed PCM. One capture per device, shared.
+r.get('/v1/devices/:id/audio', async (c) => {
+  const { id, b } = dev(c);
+  if (!b.audio) throw notSupported('live audio', b.id, b.id === 'ios-simulator' ? ['The simulator plays its sound on this Mac by itself.'] : undefined);
+  const res = c.res;
+  res.writeHead(200, { 'Content-Type': AUDIO_CONTENT_TYPE, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', Connection: 'close' });
+  res.flushHeaders();
+  res.socket?.setNoDelay(true);
+  let lastWrite = Date.now();
+  const write = (m: Buffer) => { if (!res.writableEnded && !res.destroyed) res.write(m); lastWrite = Date.now(); };
+  // Every second without sound: the listener can tell a quiet phone from a dead connection.
+  const ping = setInterval(() => { if (Date.now() - lastWrite >= 900) write(audioMessage(AUDIO_MSG.ping, Buffer.alloc(0))); }, 1000);
+  const leave = listenTo(id, { packet: (p) => write(encodeAudioPacket(p)), backlog: () => res.writableLength }, (e) => {
+    clearInterval(ping);
+    if (e) write(audioMessage(AUDIO_MSG.state, { state: 'error', code: (e as PhoneDockError).code ?? 'audio_failed', message: e.message }));
+    res.end();
+  });
+  // The socket's close, not the response's: one queued behind another request on its connection never gets that event.
+  const gone = () => { clearInterval(ping); leave(); };
+  res.on('error', () => undefined);
+  c.req.socket.once('close', gone);
+  if (c.req.socket.destroyed) gone();
   return HANDLED;
 });
 

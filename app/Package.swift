@@ -49,6 +49,7 @@ let package = Package(
             path: "Sources/PhoneDock",
             swiftSettings: [.swiftLanguageMode(.v5), .enableUpcomingFeature("BareSlashRegexLiterals")],
             linkerSettings: [.unsafeFlags(appLinkerFlags)]
-        )
+        ),
+        .testTarget(name: "PhoneDockTests", dependencies: ["PhoneDock"], path: "Tests/PhoneDockTests", swiftSettings: [.swiftLanguageMode(.v5)]),
     ]
 )

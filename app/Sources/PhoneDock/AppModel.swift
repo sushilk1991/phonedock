@@ -125,6 +125,13 @@ final class AppModel {
 
     var selectedDevice: Device? { devices.first { $0.id == selection } }
 
+    /// The sound of the device on screen (LiveAudio.swift).
+    let audio = LiveAudio()
+    func toggleSound(_ d: Device) {
+        audio.setMuted(!audio.muted.contains(d.id), d.id)
+        audio.run(client: client, device: d)
+    }
+
     func start() {
         guard !started else { return }
         started = true

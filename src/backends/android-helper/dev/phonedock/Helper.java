@@ -58,7 +58,11 @@ import org.xmlpull.v1.XmlPullParser;
  *                     clipboard is empty or holds no text; "PDERR <message>" (exit 1) when it can't be read.
  *  clip set           one-shot: reads one line of base64 utf-8 from stdin, makes it the primary clip, prints
  *                     "PDCLIP ok"; "PDERR <message>" (exit 1) when it can't. No UiAutomation connection: these work
- *                     while the ui session (or anyone else's UiAutomation client) is running. */
+ *                     while the ui session (or anyone else's UiAutomation client) is running.
+ *  audio [raise]      persistent, until stdin closes: what the device plays, as "PDAUDIO <rate> <channels>\n" and then
+ *                     raw interleaved s16le PCM, or "PDERR <message>" (exit 1; exit 3: Android 10 or older). While it
+ *                     runs the device's own speaker is silent. Nothing is written while nothing plays. "raise": put the
+ *                     media volume of this route (not the speaker's) at its maximum. */
 public final class Helper {
   private static final String ANDROID_NS = "http://schemas.android.com/apk/res/android";
   private static final int ATTR_LABEL = 0x01010001; // android.R.attr.label
@@ -81,7 +85,8 @@ public final class Helper {
     if (mode.equals("labels")) { labels(args); return; }
     if (mode.equals("ui")) { ui(args.length > 1 ? Integer.parseInt(args[1]) : 30); return; }
     if (mode.equals("clip")) { clip(args.length > 1 ? args[1] : ""); return; }
-    System.err.println("usage: ui [idleExitSec] | labels <apk>... | clip get|set");
+    if (mode.equals("audio")) { audio(args.length > 1 && args[1].equals("raise")); return; }
+    System.err.println("usage: ui [idleExitSec] | labels <apk>... | clip get|set | audio [raise]");
     System.exit(2);
   }
 
@@ -369,6 +374,172 @@ public final class Helper {
       }
     }
     return b.toString();
+  }
+
+  // ── audio ───────────────────────────────────────────────────────────────────
+  private static final int AUDIO_RATE = 48000, AUDIO_CHANNELS = 2;
+  private static final int AUDIO_CHUNK = AUDIO_RATE / 100 * AUDIO_CHANNELS * 2;   // 10 ms
+  /** Room for a stalled connection to catch up; what doesn't fit is dropped by Android, so sound never lags by more. */
+  private static final int AUDIO_BUFFER = AUDIO_CHUNK * 20;
+  /** Exact silence longer than this isn't sent (a paused player still "plays" zeros). */
+  private static final int AUDIO_SILENT_CHUNKS = 50;
+
+  /** Held while something on the phone is changed for a moment (a trial volume step, a window in front), so that the
+   *  process never ends with it left that way: leave through exitAudio(). */
+  private static final Object UNDO = new Object();
+  private static void exitAudio(int code) { synchronized (UNDO) { Runtime.getRuntime().halt(code); } }
+
+  /** The shell's own identity. A process started with app_process has no app, and AudioRecord needs a package that
+   *  belongs to its uid. */
+  private static final class ShellContext extends android.content.ContextWrapper {
+    ShellContext(android.content.Context base) { super(base); }
+    @Override public String getPackageName() { return SHELL_PACKAGE; }
+    @Override public String getOpPackageName() { return SHELL_PACKAGE; }
+    @Override public android.content.Context getApplicationContext() { return this; }
+    @Override public android.content.AttributionSource getAttributionSource() {   // API 31+
+      return new android.content.AttributionSource.Builder(android.os.Process.myUid()).setPackageName(SHELL_PACKAGE).build();
+    }
+  }
+
+  /** A context as the shell package, also set as this process's application (AudioRecord asks for that one on Android
+   *  11, and some vendor builds do on any version). */
+  private static android.content.Context shellContext() throws Exception {
+    Class<?> at = Class.forName("android.app.ActivityThread");
+    java.lang.reflect.Constructor<?> make = at.getDeclaredConstructor();
+    make.setAccessible(true);
+    Object thread = make.newInstance();
+    setField(at, "sCurrentActivityThread", null, thread);
+    setField(at, "mSystemThread", thread, true);
+    android.content.Context ctx = new ShellContext((android.content.Context) at.getMethod("getSystemContext").invoke(thread));
+    android.app.Application app = new android.app.Application();
+    setField(android.content.ContextWrapper.class, "mBase", app, ctx);
+    setField(at, "mInitialApplication", thread, app);
+    return ctx;
+  }
+
+  private static void setField(Class<?> c, String name, Object on, Object value) throws Exception {
+    java.lang.reflect.Field f = c.getDeclaredField(name);
+    f.setAccessible(true);
+    f.set(on, value);
+  }
+
+  /** Records REMOTE_SUBMIX: Android sends what it would play to this process instead of the speaker. The shell user may
+   *  (CAPTURE_AUDIO_OUTPUT) since Android 11, and apps can't opt out of it as they can of playback capture. */
+  private static android.media.AudioRecord startAudio(android.content.Context ctx) throws Exception {
+    android.media.AudioRecord.Builder b = new android.media.AudioRecord.Builder();
+    if (android.os.Build.VERSION.SDK_INT >= 31) b.setContext(ctx);
+    android.media.AudioRecord rec = b.setAudioSource(android.media.MediaRecorder.AudioSource.REMOTE_SUBMIX)
+      .setAudioFormat(new android.media.AudioFormat.Builder().setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+        .setSampleRate(AUDIO_RATE).setChannelMask(android.media.AudioFormat.CHANNEL_IN_STEREO).build())
+      .setBufferSizeInBytes(AUDIO_BUFFER).build();
+    rec.startRecording();
+    if (rec.getRecordingState() != android.media.AudioRecord.RECORDSTATE_RECORDING) {
+      rec.release();
+      throw new IllegalStateException("recording did not start");
+    }
+    return rec;
+  }
+
+  /** Android keeps a media volume per output. The submix's starts at the default (5 of 15: 32 dB down), far too quiet to
+   *  listen to, so the first capture on a device puts it at the maximum. Never the speaker's: setStreamVolume goes to
+   *  whichever output AudioService believes is in use, and on Android 16 that was still the speaker after media had
+   *  moved to the submix. Android 14+ can name the output instead, as long as it isn't in use yet: call this before
+   *  recording there, and after it on older versions. */
+  private static void raiseSubmixVolume(android.content.Context ctx) {
+    try {
+      final int music = android.media.AudioManager.STREAM_MUSIC;
+      android.media.AudioManager am = android.media.AudioManager.class.getConstructor(android.content.Context.class).newInstance(ctx);
+      int max = am.getStreamMaxVolume(music);
+      if (android.os.Build.VERSION.SDK_INT >= 34) {
+        Class<?> vi = Class.forName("android.media.VolumeInfo"), vb = Class.forName("android.media.VolumeInfo$Builder"), dev = Class.forName("android.media.AudioDeviceAttributes");
+        Object b = vb.getConstructor(int.class).newInstance(music);
+        vb.getMethod("setMinVolumeIndex", int.class).invoke(b, 0);
+        vb.getMethod("setMaxVolumeIndex", int.class).invoke(b, max);
+        vb.getMethod("setVolumeIndex", int.class).invoke(b, max);
+        Object submix = dev.getConstructor(int.class, String.class).newInstance(0x8000 /* AudioSystem.DEVICE_OUT_REMOTE_SUBMIX */, "0");
+        Class<?> dvm = Class.forName("android.media.AudioDeviceVolumeManager");
+        dvm.getMethod("setDeviceVolume", vi, dev).invoke(dvm.getConstructor(android.content.Context.class).newInstance(ctx), vb.getMethod("build").invoke(b), submix);
+        return;
+      }
+      // Older: one step first, once the route has settled, and the rest only if Android filed that step under the submix.
+      // Then step by step, each from where the last one ended: a call answered meanwhile moves media to another output.
+      Thread.sleep(1000);
+      synchronized (UNDO) {
+        int was = am.getStreamVolume(music), step = was < max ? was + 1 : was - 1;
+        am.setStreamVolume(music, step, 0);
+        boolean onSubmix = false;
+        try {
+          Thread.sleep(1000);   // AudioService writes the setting half a second later
+          onSubmix = sh("settings get system volume_music_remote_submix").trim().equals(String.valueOf(step));
+        } finally { if (!onSubmix) am.setStreamVolume(music, was, 0); }
+        if (!onSubmix) System.err.println("volume: not raised, media volume isn't the submix's");
+        else for (int v = step; v < max && am.getStreamVolume(music) == v; v++) am.setStreamVolume(music, v + 1, 0);
+      }
+    } catch (Throwable t) {
+      System.err.println("volume: " + (t instanceof InvocationTargetException ? t.getCause() : t));
+    }
+  }
+
+  private static String sh(String cmd) throws Exception {
+    Process p = new ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start();
+    p.getOutputStream().close();
+    ByteArrayOutputStream o = new ByteArrayOutputStream();
+    byte[] b = new byte[1024];
+    for (int n; (n = p.getInputStream().read(b)) > 0; ) o.write(b, 0, n);
+    p.waitFor();
+    return o.toString("UTF-8");
+  }
+
+  /** Android 11 lets only a uid with an activity in front start recording (it may go on afterwards), so one of the shell
+   *  package's own activities is shown for that moment, as scrcpy does. */
+  private static android.media.AudioRecord startAudioInFront(android.content.Context ctx) throws Exception {
+    try { return startAudio(ctx); } catch (Exception e) { /* not in front */ }
+    synchronized (UNDO) {
+      try {
+        sh("am start -n com.android.shell/.HeapDumpActivity");
+        for (int i = 0; ; i++) {
+          try { return startAudio(ctx); }
+          catch (Exception e) { if (i == 20) throw new IllegalStateException("Android 11 needs the phone unlocked to start sending sound"); }
+          Thread.sleep(100);
+        }
+      } finally { sh("am force-stop com.android.shell"); }
+    }
+  }
+
+  /** `audio` (see the class comment). */
+  private static void audio(boolean raise) {
+    if (android.os.Build.VERSION.SDK_INT < 30) { say("PDERR needs Android 11 or later"); System.exit(3); }
+    // The host closes stdin (or goes away) to stop. Reading may be stuck in a write, so exit from here.
+    Thread host = new Thread(() -> {
+      try { while (System.in.read() >= 0) { /* nothing is sent */ } } catch (Throwable t) { /* gone */ }
+      exitAudio(0);
+    });
+    host.setDaemon(true);
+    host.start();
+    try {
+      android.os.Looper.prepareMainLooper();
+      final android.content.Context ctx = shellContext();
+      final boolean named = android.os.Build.VERSION.SDK_INT >= 34;
+      if (raise && named) raiseSubmixVolume(ctx);
+      android.media.AudioRecord rec = android.os.Build.VERSION.SDK_INT == 30 ? startAudioInFront(ctx) : startAudio(ctx);
+      if (raise && !named) new Thread(() -> raiseSubmixVolume(ctx)).start();
+      out = new FileOutputStream(FileDescriptor.out);
+      out.write(("PDAUDIO " + AUDIO_RATE + " " + AUDIO_CHANNELS + "\n").getBytes(StandardCharsets.UTF_8));
+      byte[] buf = new byte[AUDIO_CHUNK];
+      int silent = 0;
+      while (true) {
+        int n = rec.read(buf, 0, buf.length);
+        if (n <= 0) { System.err.println("AudioRecord.read: " + n); break; }   // audioserver restarted: the host starts again
+        boolean zero = true;
+        for (int i = 0; i < n && zero; i++) zero = buf[i] == 0;
+        silent = zero ? silent + 1 : 0;
+        if (silent <= AUDIO_SILENT_CHUNKS) out.write(buf, 0, n);
+      }
+    } catch (Throwable t) {
+      Throwable c = t instanceof InvocationTargetException && t.getCause() != null ? t.getCause() : t;
+      if (out == null) say("PDERR " + c); else System.err.println(c);
+    }
+    exitAudio(1);
   }
 
   // ── clipboard ───────────────────────────────────────────────────────────────

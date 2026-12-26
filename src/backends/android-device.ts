@@ -6,6 +6,7 @@ import * as A from './android-common.ts';
 import { androidLockState, androidUnlock } from './android-lock.ts';
 import * as T from './android-trace.ts';
 import * as C from './android-clipboard.ts';
+import { adbAudioStream } from './android-audio.ts';
 import { adbFrameStream, adbVideoStream } from './android-video.ts';
 import { sleep, waitFor } from '../core/exec.ts';
 import {
@@ -172,7 +173,7 @@ export const backend: Backend & {
         platform: 'android', kind: 'physical', state, managed: false, model, connection: isNetwork(d.serial) ? 'wifi' : 'usb',
         osVersion: info?.release ? `Android ${info.release}${info.sdk ? ` (API ${info.sdk})` : ''}` : undefined,
         screen: state === 'running' ? A.knownScreen(d.serial) : undefined,
-        capabilities: [...backend.capabilities],
+        capabilities: A.capsForApi(backend.capabilities, Number(info?.sdk) || undefined),
         error: state === 'unauthorized' ? 'Accept the USB debugging prompt on the phone' : undefined,
         meta: { serial: d.serial, transports: members.map((m) => m.d.serial), ...d.props },
       } satisfies Device;
@@ -224,11 +225,11 @@ export const backend: Backend & {
     return { message: `${pairOut}\n${r.message}`, serial: await hardwareSerial(r.serial), paired: p.serial };
   },
 
-  async openWindow(id) {
+  async openWindow(id, opts = {}) {
     const serial = await requireOnline(id);
     const scrcpy = which('scrcpy');
     if (!scrcpy) throw new PhoneDockError('The tool needed to open the device window is missing', 'scrcpy_missing', 501, ['Install scrcpy and try again.'], 'Install scrcpy with brew install scrcpy.');
-    spawn(scrcpy, ['-s', serial], { detached: true, stdio: 'ignore', env: { ...toolEnv(), ADB: A.adbPath() } }).unref();
+    spawn(scrcpy, ['-s', serial, ...(opts.silent ? ['--no-audio'] : [])], { detached: true, stdio: 'ignore', env: { ...toolEnv(), ADB: A.adbPath() } }).unref();
   },
   async getSettings(id) { return A.getSettings(await requireOnline(id)); },
   async setSettings(id, patch) { await A.setSettings(await requireOnline(id), patch); },
@@ -237,6 +238,7 @@ export const backend: Backend & {
   async screenInfo(s) { return A.screenInfo(await requireOnline(s)); },
   // `s` is the hardware serial; adb needs the live transport (over Wi-Fi it differs), found when the stream starts
   stream(s, opts) { return adbFrameStream(() => requireOnline(s), opts); },
+  audio(s) { return adbAudioStream(() => requireOnline(s)); },
   video(s, opts) { return adbVideoStream(() => requireOnline(s), opts); },
   async uiTree(s) { return A.uiTree(await requireOnline(s)); },
   async tap(s, x, y) { await A.tap(await requireOnline(s), x, y); },

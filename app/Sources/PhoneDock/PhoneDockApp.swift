@@ -245,6 +245,10 @@ struct DeviceMenuItems: View {
         }
         .keyboardShortcut(.downArrow)
         .disabled(!(running && hw.volume))
+        let sound = d.map { SoundStatus($0, model.audio) }
+        Button(sound?.action ?? "Mute Sound") { if let d { model.toggleSound(d) } }
+            .keyboardShortcut("m", modifiers: [.command, .shift])
+            .disabled(!(running && sound?.enabled == true))
         Divider()
         Button("Save Screenshot") { if let d { model.screenshot(d) } }
             .keyboardShortcut("s")
@@ -378,8 +382,8 @@ struct ContentView: View {
     @State private var toastLift: CGFloat?
     /// Below this detail width, Open in Separate Window (also in the Device menu and the sidebar's context menu)
     /// leaves the toolbar first, so nothing falls into the » overflow menu. At the 960 pt minimum window with default
-    /// sidebar (250 pt) and inspector (320 pt) the detail column is 390 pt, which fits all four actions cleanly.
-    static let narrowToolbarBelow: CGFloat = 340
+    /// sidebar (250 pt) and inspector (320 pt) the detail column is 390 pt, which fits all five actions cleanly.
+    static let narrowToolbarBelow: CGFloat = 380
 
     var body: some View {
         let _ = SelfTest.count("body.root")
@@ -567,7 +571,7 @@ struct ContentView: View {
             ContentUnavailableView("Select a Device", systemImage: "iphone.gen3")
         }
     }
-    /// Toolbar device actions: Power ▾ · Screenshot · Record · Separate Window. Each conditional action is its own
+    /// Toolbar device actions: Power ▾ · Screenshot · Record · Sound · Separate Window. Each conditional action is its own
     /// `ToolbarItem` so macOS 26+ Liquid Glass toolbar platters resize cleanly when items appear or hide (e.g. `narrow`).
     @ToolbarContentBuilder
     private func deviceToolbarActions(_ device: Device, narrow: Bool) -> some ToolbarContent {
@@ -613,6 +617,16 @@ struct ContentView: View {
                     .help("Record Screen (⌘R)")
                     .disabled(true)
             }
+        }
+        ToolbarItem(placement: .primaryAction) {
+            let sound = SoundStatus(device, model.audio)
+            Button { model.toggleSound(device) } label: {
+                // One width for every state, so the buttons beside it stay put.
+                Label { Text(sound.action) } icon: { Image(systemName: sound.symbol).frame(width: 22) }
+            }
+                .help(sound.help)
+                .disabled(!sound.enabled)
+                .testAnchor("Sound")
         }
         if device.can("window"), !narrow {
             ToolbarItem(placement: .primaryAction) {

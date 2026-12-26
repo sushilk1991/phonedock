@@ -504,6 +504,7 @@ final class VideoConnection: NSObject, URLSessionDataDelegate, @unchecked Sendab
     private var session: URLSession?
     private var reader = VideoWire.Reader()
     private let request: URLRequest
+    private let contentType: String
     private let queue: DispatchQueue
     private let onMessage: (VideoWire.Message) -> Void
     private let onEnd: (End) -> Void
@@ -513,8 +514,9 @@ final class VideoConnection: NSObject, URLSessionDataDelegate, @unchecked Sendab
     private var ended = false
     private var streamError: APIError?
 
-    init(request: URLRequest, queue: DispatchQueue, onMessage: @escaping (VideoWire.Message) -> Void, onEnd: @escaping (End) -> Void) {
+    init(request: URLRequest, contentType: String = VideoWire.contentType, queue: DispatchQueue, onMessage: @escaping (VideoWire.Message) -> Void, onEnd: @escaping (End) -> Void) {
         self.request = request
+        self.contentType = contentType
         self.onMessage = onMessage
         self.onEnd = onEnd
         self.queue = queue
@@ -548,7 +550,7 @@ final class VideoConnection: NSObject, URLSessionDataDelegate, @unchecked Sendab
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         let http = response as? HTTPURLResponse
         status = http?.statusCode ?? 0
-        isVideo = status == 200 && (http?.value(forHTTPHeaderField: "Content-Type") ?? "").hasPrefix(VideoWire.contentType)
+        isVideo = status == 200 && (http?.value(forHTTPHeaderField: "Content-Type") ?? "").hasPrefix(contentType)
         completionHandler(.allow)
     }
 
@@ -557,7 +559,7 @@ final class VideoConnection: NSObject, URLSessionDataDelegate, @unchecked Sendab
         guard isVideo else { if body.count < 64 * 1024 { body.append(data) }; return }
         for m in reader.push(data) {
             if m.type == VideoWire.state, let o = try? JSONSerialization.jsonObject(with: m.payload) as? [String: Any], o["state"] as? String == "error" {
-                streamError = APIError(status: 502, code: o["code"] as? String ?? "stream_failed", message: o["message"] as? String ?? "The live video stopped")
+                streamError = APIError(status: 502, code: o["code"] as? String ?? "stream_failed", message: o["message"] as? String ?? "The live stream stopped")
                 continue
             }
             onMessage(m)

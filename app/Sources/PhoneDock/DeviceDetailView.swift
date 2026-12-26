@@ -77,6 +77,13 @@ struct DeviceDetailView: View {
         frames.run(client: model.client, deviceId: device.id, active: device.isRunning, video: device.can("video"))
     }
 
+    /// Closed, with the app kept open by its Settings window: this view stays, unseen.
+    @State private var windowClosed = false
+    /// Unlike the picture, sound goes on while the window is covered: that is how one listens to music.
+    private func runAudio() {
+        if windowClosed { model.audio.stop(device.id) } else { model.audio.run(client: model.client, device: device) }
+    }
+
     /// Device pixels, from the stream first (each frame says the size it shows), then the device record, then a
     /// typical phone. A frame turned the other way than that size wins: the screen has just rotated.
     private var pixelSize: CGSize {
@@ -134,23 +141,29 @@ struct DeviceDetailView: View {
         .background(WindowVisibility(visible: $windowVisible))
         .onAppear {
             runFrames()
+            runAudio()
             if SelfTest.enabled { SelfTest.frameLoop = frames }
         }
         .onChange(of: windowVisible) { _, v in
             if SelfTest.enabled { SelfTest.log("WINDOW visible=\(v) live=\(v || !FrameLoop.pauseWhenHidden)") }
             runFrames()
+            if v, windowClosed { windowClosed = false; runAudio() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { n in
+            if (n.object as? NSWindow)?.identifier?.rawValue == "main" { windowClosed = true; runAudio() }
         }
         .onChange(of: device.id) { runFrames() }
-        .onChange(of: device.state) { runFrames() }
+        .onChange(of: device.state) { runFrames(); runAudio() }
+        .onChange(of: device.can("audio")) { runAudio() }
         .onChange(of: frames.asleep) { _, a in
             if a { model.asleep.insert(device.id) } else { model.asleep.remove(device.id) }
         }
         .onChange(of: device.isRunning) { _, r in if !r { model.asleep.remove(device.id) } }
-        .onChange(of: model.connection) { frames.stop(); runFrames() }
+        .onChange(of: model.connection) { frames.stop(); runFrames(); model.audio.stop(device.id); runAudio() }
         // Video can arrive while the phone is on screen (pymobiledevice3 installed for an iPhone): switch from polled
         // screenshots to the stream. `run` keeps a running loop as it is, so stop it first.
         .onChange(of: device.can("video")) { frames.stop(); runFrames() }
-        .onDisappear { frames.stop(); model.asleep.remove(device.id) }
+        .onDisappear { frames.stop(); model.audio.stop(device.id); model.asleep.remove(device.id) }
     }
 }
 

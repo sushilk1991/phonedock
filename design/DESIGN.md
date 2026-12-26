@@ -122,7 +122,7 @@ window to the bottom**, and its toolbar band is the top of that surface, not a s
 | Column | Surface | Width (pt) | Toolbar band, leading → trailing |
 |---|---|---|---|
 | Sidebar | system sidebar material (measured `#E6E6EA` / `#1C1C1E`) | 225–360, ideal 250 | traffic lights · ＋ Add Device · Sidebar toggle |
-| Detail | `Surface.stage` up to the top edge (`.toolbarBackgroundVisibility(.hidden, for: .windowToolbar)`) | the rest; window minimum 960 × 640 | title and subtitle · Power ▾ · Screenshot · Record · Open in Separate Window |
+| Detail | `Surface.stage` up to the top edge (`.toolbarBackgroundVisibility(.hidden, for: .windowToolbar)`) | the rest; window minimum 960 × 640 | title and subtitle · Power ▾ · Screenshot · Record · Sound · Open in Separate Window |
 | Inspector | system inspector material, the same tone as the sidebar | 280–420, ideal 320 | tab picker · Inspector toggle |
 
 - **Lines.** The only lines in the chrome are the two vertical split dividers (system `separatorColor`). No hairline
@@ -188,14 +188,15 @@ Never show that control changed or a handoff resolved until the service confirms
 explicit click; the first click on the screen during a handoff doesn't take over.
 
 **Toolbar** Title = device name with subtitle "Pixel 9 · Android 16" · Power ▾ (Start, Shut Down; ⌥ Cold Boot) ·
-Screenshot · Record · Open in Separate Window · Inspector toggle. The sidebar's own toolbar band holds **＋ Add
+Screenshot · Record · Sound (mute; `speaker.wave.2` / `speaker.slash`, dimmed with the reason in its tooltip where a
+device has none) · Open in Separate Window · Inspector toggle. The sidebar's own toolbar band holds **＋ Add
 Device** and then the Sidebar toggle at its trailing end (top right of the sidebar), mirroring the Inspector toggle.
 With the sidebar hidden the system moves both to the leading end of the main toolbar, by the traffic lights (see
 [Window chrome](#window-chrome)). A connection pill appears only when something is wrong ("Reconnecting…", or "Can’t connect to
 PhoneDock" with Try Again). While recording: a static red dot and a ticking timer.
 The inspector's own toolbar band holds the inspector tabs (icon-only segmented picker, as in the mockup) and, at
 its trailing end, the Inspector toggle (top right of the window, as in Xcode). With the inspector hidden the toggle
-is the last item of the main toolbar. When the detail column is narrower than 340 pt
+is the last item of the main toolbar. When the detail column is narrower than 380 pt
 (`narrowToolbarBelow`), Open in Separate Window leaves the toolbar first (it stays in the Device menu and the sidebar
 context menu), so nothing falls into ».
 

@@ -20,6 +20,7 @@ export type Capability =
   | 'record' | 'crashes' | 'appData' | 'doubleTap' | 'pinch' | 'appearance' | 'settings'
   | 'trace'    // performance trace of one app (startTrace/stopTrace)
   | 'video'    // live H.264 video (Backend.video, GET /v1/devices/:id/video)
+  | 'audio'    // live sound (Backend.audio, GET /v1/devices/:id/audio)
   | 'unlock'   // unattended passcode/keyguard unlock (Backend.unlock, POST /v1/devices/:id/unlock)
   | 'touch';   // one live finger: down / move / up as they happen (Backend.touch), for a person dragging on the screen
 
@@ -609,6 +610,21 @@ export interface VideoStream {
   requestKeyFrame?(): void;
 }
 
+/** What a live audio source sends (served by `GET /v1/devices/:id/audio`, docs/API.md "Live audio"). */
+export type AudioPacket =
+  /** Sent first: how to read every `pcm` after it. */
+  | { type: 'format'; sampleRate: number; channels: number }
+  /** Interleaved signed 16-bit little-endian samples, whole frames only. `at`: ms since the epoch when the daemon got
+   *  them. None come while the device plays nothing. */
+  | { type: 'pcm'; data: Buffer; at: number };
+
+/** What the device plays, live. The daemon starts at most one per device and fans its packets out. */
+export interface AudioStream {
+  onPacket(cb: (p: AudioPacket) => void): void;
+  onEnd(cb: (err?: Error) => void): void;
+  stop(): void;
+}
+
 export interface Backend {
   readonly id: string;           // 'android-emulator' | 'android-device' | 'ios-simulator' | 'ios-device' | 'qemu' | 'corellium'
   readonly displayName: string;
@@ -635,7 +651,7 @@ export interface Backend {
   saveSnapshot?(nativeId: string, name: string): Promise<void>;
   restoreSnapshot?(nativeId: string, name: string): Promise<void>;
   deleteSnapshot?(nativeId: string, name: string): Promise<void>;
-  openWindow?(nativeId: string): Promise<void>;                     // native low-latency viewer (Simulator.app / scrcpy / emulator window)
+  openWindow?(nativeId: string, opts?: { silent?: boolean }): Promise<void>;                     // native low-latency viewer (Simulator.app / scrcpy / emulator window)
 
   // ── idle sleep (optional, added in 0.7.0; the daemon only sleeps devices whose backend has all three) ──
   /** Check a running device can sleep (else throw: `disk_full`, `not_found`…) and note who it is now. Changes nothing. */
@@ -659,6 +675,8 @@ export interface Backend {
   /** Live video straight from the device's encoder (additive; `GET /v1/devices/:id/video`). `maxSize` bounds the
    *  longer side of the encoded picture. Backends that have it share one capture between it and `stream()`. */
   video?(nativeId: string, opts?: { maxSize?: number }): VideoStream;
+  /** What the device plays, live (additive; `GET /v1/devices/:id/audio`). On Android its own speaker is silent meanwhile. */
+  audio?(nativeId: string): AudioStream;
   uiTree?(nativeId: string): Promise<UiTree>;
 
   // ── input ──────────────────────────────────────────────────────────────

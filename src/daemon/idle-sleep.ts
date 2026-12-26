@@ -10,7 +10,7 @@ import { DEFAULT_PORT, stateDir } from '../core/paths.ts';
 import { PhoneDockError, type Backend, type BootOptions, type Device, type DeviceSleep, type SleepState, type WakeReport } from '../core/types.ts';
 import {
   assertDeviceAllowed, backends, createdByPhoneDock, deviceDecorators, deviceJobRunning, emit, expectedStops, getBackend, getDevice, invalidateDevices, isDeviceAllowed,
-  leaseView, listDevices, logAction, pendingHandoff, recordings, safeId, splitId, stopStreamsFor, uiCache, watched, withTransition,
+  leaseView, listDevices, listenedTo, logAction, pendingHandoff, recordings, safeId, splitId, stopStreamsFor, uiCache, watched, withTransition,
 } from './core.ts';
 import { traces } from './trace.ts';
 import { proxyManager } from './proxies.ts';
@@ -209,6 +209,7 @@ export function keepAwakeReasons(id: string): string[] {
   if (hasActiveLocationRoute(id)) out.push('a GPS route is playing');
   if (deviceJobRunning(id)) out.push('a job is running on it');
   if (watched(id)) out.push('its screen is on view');
+  if (listenedTo(id)) out.push('someone is listening to it');
   return out;
 }
 
@@ -226,7 +227,7 @@ export type RequestKind = 'use' | 'observe' | 'control' | 'none';
 const OBSERVE = new Set([
   'GET /v1/devices/:id', 'GET /v1/devices/:id/actions', 'GET /v1/devices/:id/requests/:requestId', 'GET /v1/devices/:id/recording',
   'GET /v1/devices/:id/snapshots', 'GET /v1/devices/:id/info', 'GET /v1/devices/:id/trace', 'GET /v1/devices/:id/traces',
-  'GET /v1/devices/:id/frame', 'GET /v1/devices/:id/stream', 'GET /v1/devices/:id/video', 'GET /v1/devices/:id/apps/:appId/data',
+  'GET /v1/devices/:id/frame', 'GET /v1/devices/:id/stream', 'GET /v1/devices/:id/video', 'GET /v1/devices/:id/audio', 'GET /v1/devices/:id/apps/:appId/data',
   'GET /v1/devices/:id/environment',   // the controls a kind of device supports: from its backend and kind alone
   'GET /v1/devices/:id/proxy',
   'GET /v1/devices/:id/location',

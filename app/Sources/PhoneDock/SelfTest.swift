@@ -132,6 +132,8 @@ enum Clipboard {
 ///   {"op":"recordWindow","path":"/tmp/w.mov","fps":30,"scale":2,"codec":"prores"}  start recording the main
 ///                                                       window through ScreenCaptureKit (WindowRecorder.swift): ProRes
 ///                                                       4444 with alpha, or "codec":"h264". Sheets aren't in it.
+///   {"op":"audio"}                                     log the sound: state, engine, tooltip, and level, delay, skips and dry
+///                                                       spells since the last one (it plays at volume 0 in self-tests)
 ///   {"op":"stopRecordWindow"}                           finish the movie (also done at the end of a run)
 ///   {"op":"tapText","text":"Password"}                  find an element on the selected device (daemon /find) and
 ///                                                       click its centre on the live screen (input as the person)
@@ -532,6 +534,11 @@ enum SelfTest {
                 if landed { log("#\(i) tapText tap logged after \(Int(Date().timeIntervalSince(clicked) * 1000))ms"); break }
                 log("#\(i) tapText \"\(q)\" no tap in the action log 10 s after click \(attempt)\(attempt == 1 ? "; clicking again" : "")")
             }
+        case "audio":
+            guard let a = model?.audio else { fail("#\(i) audio FAIL no model"); return }
+            let p = a.player
+            let (running, starts, s) = p.queue.sync { (p.isRunning, p.starts, p.buffer?.takeStats() ?? .init()) }
+            log("AUDIO state=\(a.state) device=\(a.deviceId ?? "-") engine=\(running) starts=\(starts) peak=\(String(format: "%.3f", s.peak)) bufferedMs=\(s.bufferedFrames / 48) skips=\(s.skips) dries=\(s.dries) tooltip=\"\(model?.selectedDevice.map { SoundStatus($0, a).help } ?? "-")\"")
         case "stopRecordWindow":
             guard let (path, n, secs, err) = await WindowRecorder.stop() else { fail("#\(i) stopRecordWindow FAIL not recording"); return }
             if let err, n == 0 { fail("#\(i) stopRecordWindow FAIL \(err)"); return }
@@ -650,8 +657,9 @@ enum SelfTest {
             if status == 0 { log("#\(i) screenshotWindow \(path) window=\(win.windowNumber)") }
             else if background, render(win, to: path) { log("#\(i) screenshotWindow \(path) window=\(win.windowNumber) (drawn in-process: background run)") }
             else { fail("#\(i) screenshotWindow FAIL screencapture status \(status)") }
-        case "closeWindow":   // {"op":"closeWindow","title":"Settings"}
-            guard let win = otherWindow(s["title"] as? String ?? "", main: w) else { fail("#\(i) closeWindow FAIL no window"); return }
+        case "closeWindow":   // {"op":"closeWindow","title":"Settings"} ("main": the main one)
+            let title = s["title"] as? String ?? ""
+            guard let win = title == "main" ? w : otherWindow(title, main: w) else { fail("#\(i) closeWindow FAIL no window"); return }
             win.close()
             log("#\(i) closeWindow \(win.windowNumber)")
         case "frameOf":   // {"op":"frameOf","name":"device-frame"} – window points, top-left origin

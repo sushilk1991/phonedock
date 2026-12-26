@@ -7,7 +7,8 @@ import { loadBackends } from '../backends/index.ts';
 import { probeVideo } from '../backends/ios-common.ts';
 import { instrumentBackend } from './metrics.ts';
 import { PHONEDOCK_HOME, daemonInfoName, stateDir } from '../core/paths.ts';
-import { PhoneDockError, type Backend, type Device, type DeviceSpec, type FrameStream, type Handoff, type HandoffState, type Lease, type ScreenInfo, type UiTree, type VideoStream } from '../core/types.ts';
+import { PhoneDockError, type Backend, type Device, type DeviceSpec, type FrameStream, type Handoff, type HandoffState, type Lease, type ScreenInfo, type UiTree, type AudioStream, type VideoStream } from '../core/types.ts';
+import { AudioFanout, type AudioSink } from '../core/audio.ts';
 import { VideoFanout } from '../core/video.ts';
 import { inputScope, inputWasSent, ownershipChanged } from './execution.ts';
 import { redactInputValue } from '../core/secrets.ts';
@@ -682,6 +683,7 @@ function isStreaming(deviceId: string): boolean {
 export function stopStreamsFor(deviceId: string) {
   for (const [k, s] of streams) if (k.startsWith(deviceId + '|')) { s.ended = true; streams.delete(k); try { s.stream.stop(); } catch { /* */ } }
   for (const [k, v] of videos) if (k.startsWith(deviceId + '|')) endVideo(k, v);
+  const a = audios.get(deviceId); if (a) endAudio(a);
 }
 /** The screen turned: streams that can restart at the new size do (viewers keep the last frame meanwhile); others stop
  *  and the next viewer starts a fresh one. */
@@ -702,6 +704,7 @@ export function streamStats() {
     ...[...streams.values()].map((s) => ({ key: s.key, kind: 'jpeg', viewers: s.viewers, hasFrame: !!s.latest, ageMs: s.latestAt ? Date.now() - s.latestAt : null, firstFrameMs: s.latestAt && s.firstFrameAt ? s.firstFrameAt - s.startedAt : null, fallbackCaptures: s.fallbackCaptures })),
     ...[...videos.values()].map((v) => ({ key: v.key, kind: 'video', viewers: v.viewers, hasFrame: v.fanout.cache.decodable, ageMs: v.lastFrameAt ? Date.now() - v.lastFrameAt : null, firstFrameMs: v.firstFrameAt ? v.firstFrameAt - v.startedAt : null,
       frames: v.frames, cachedFrames: v.fanout.cache.frames.length, cachedBytes: v.fanout.cache.bytes, dropped: v.fanout.dropped, resyncs: v.fanout.resyncs })),
+    ...[...audios.values()].map((a) => ({ key: a.deviceId, kind: 'audio', viewers: a.fanout.size, hasFrame: a.lastSoundAt > 0, ageMs: a.lastSoundAt ? Date.now() - a.lastSoundAt : null, firstFrameMs: a.firstPacketAt ? a.firstPacketAt - a.startedAt : null, dropped: a.fanout.dropped })),
   ];
 }
 
@@ -749,6 +752,57 @@ export function sharedVideo(deviceId: string, maxSize: number): SharedVideo {
   stream.onEnd((e) => endVideo(key, v, e));
   videos.set(key, v);
   return v;
+}
+
+// ── shared live audio ───────────────────────────────────────────────────────
+/** One capture per device, shared by its GET /audio listeners. It stops with the last one, at once: an Android phone's
+ *  own speaker is silent until then. */
+export interface SharedAudio {
+  deviceId: string; stream: AudioStream; fanout: AudioFanout; ended: boolean;
+  startedAt: number; firstPacketAt?: number; lastSoundAt: number;
+  /** Per listener: called once if the source ends before the listener leaves. */
+  onEnd: Map<AudioSink, (err?: Error) => void>;
+}
+const audios = new Map<string, SharedAudio>();
+function endAudio(a: SharedAudio, err?: Error) {
+  if (a.ended) return;
+  a.ended = true;
+  if (audios.get(a.deviceId) === a) audios.delete(a.deviceId);
+  a.stream.stop();
+  const left = [...a.onEnd.values()];
+  a.onEnd.clear();
+  for (const cb of left) cb(err);
+}
+/** Adds a listener, starting the capture for the first one. Returns how to leave. */
+export function listenTo(deviceId: string, sink: AudioSink, onEnd: (err?: Error) => void): () => void {
+  let a = audios.get(deviceId);
+  if (!a) {
+    const { backend, nativeId } = splitId(deviceId);
+    const stream = getBackend(backend).audio!(nativeId);
+    const na: SharedAudio = { deviceId, stream, fanout: new AudioFanout(), ended: false, startedAt: Date.now(), lastSoundAt: 0, onEnd: new Map() };
+    stream.onPacket((p) => {
+      if (na.ended) return;
+      na.firstPacketAt ??= Date.now();
+      if (p.type === 'pcm') na.lastSoundAt = Date.now();
+      na.fanout.packet(p);
+    });
+    stream.onEnd((e) => endAudio(na, e));
+    audios.set(deviceId, a = na);
+  }
+  const mine = a;
+  mine.onEnd.set(sink, onEnd);
+  mine.fanout.add(sink);
+  return () => {
+    mine.onEnd.delete(sink);
+    if (mine.fanout.remove(sink) && !mine.fanout.size) endAudio(mine);
+  };
+}
+/** Someone has the device's sound playing (or would, if it made any). */
+export const hasListener = (deviceId: string): boolean => audios.has(deviceId);
+/** Someone hears the device right now (idle sleep counts it as use). A connected listener of a silent phone doesn't. */
+export function listenedTo(deviceId: string, now = Date.now()): boolean {
+  const a = audios.get(deviceId);
+  return !!a && now - a.lastSoundAt < 5_000;
 }
 
 // ── human handoffs ──────────────────────────────────────────────────────────

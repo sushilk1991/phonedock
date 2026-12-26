@@ -94,6 +94,7 @@ their screen size across shutdowns, so a stopped one still has `screen` (in port
 | GET | /v1/devices/:id/stream | `?maxSize=720&fps=15&token=` | `multipart/x-mixed-replace; boundary=frame` MJPEG |
 | GET | /v1/devices/:id/frame | `?maxSize=720`, optional `If-None-Match` | latest JPEG frame from the live stream (starts the stream if needed; falls back to screenshot). Responses include `ETag`; a matching validator returns 304 with no body. `X-Frame-Source` is `stream` or `screenshot`. Stream frames carry `X-Device-Width`/`X-Device-Height`: the screen size the frame shows, which changes the moment the device turns (use it, not an earlier `Device.screen`, to map clicks on that frame). Until the stream's first frame (a new stream gets 250 ms), the screenshot fallback is shared by concurrent requests and refreshed at most once a second, so polls in between get the same `ETag` (and 304). |
 | GET | /v1/devices/:id/video | `?maxSize=1280` (160–4096) | `application/vnd.phonedock.video`: the screen as H.264 or HEVC straight from the device's encoder, framed (see *Live video*). Devices that have it list `video` in their capabilities (Android emulators and phones: H.264; iPhones on iOS 27+: HEVC); `501 not_supported` elsewhere |
+| GET | /v1/devices/:id/audio | – | `application/vnd.phonedock.audio`: what the device plays, as framed PCM (see *Live audio*). Devices that have it list `audio` (Android 11 and later, emulators and phones); `501 not_supported` elsewhere |
 | GET | /v1/devices/:id/ui | `?format=json|text&ocrFallback=1&partialOcr=1` | json: `UiTree` + `prompt: SystemPrompt \| null` (see *System prompts*); text: compact outline, one element per line: `e12 Button "Sign in" @(540,1210) [w×h]`, plus a `# prompt: …` line after the header when a prompt is on screen. See *Partial trees* below |
 | POST | /v1/devices/:id/find | `{ text?, id?, type?, match?: 'contains'\|'exact'\|'regex', index?, limit?: 20, ocrFallback?: true }` (≥1 of text/id/type) | `{ source, total, index, match: ElementMatch \| null, matches: ElementMatch[], screen, capturedAt, snapshotId?, ocrTried, ocrError?, summary?, scrollable? }` (`ocrError`: why the OCR fallback could not run). With no match: `summary`, and `scrollable` = can anything on this screen scroll (`true`/`false`; `null` = unknown: iOS, OCR, webviews), so a client only suggests scrolling when it can help |
 | GET | /v1/devices/:id/focus | `?waitMs=0` (≤10000; polls until a field is focused or a keyboard is up) | `{ known, ok, focused: ElementMatch \| null, keyboard, elapsedMs, reason? }`. `known: false` (with `reason`) when the device can't tell: the iOS simulator's tree has no focus flag, so with a hardware keyboard (no on-screen keyboard) focus is unknown, not absent |
@@ -164,12 +165,45 @@ that decodes H.264 or HEVC (the Mac app decodes both in hardware). It is one lon
   encoder before the 3-minute limit, seamlessly). A rotation restarts it at the new size (`screen`, then a new
   `config` and a key frame; viewers keep the last picture meanwhile, about half a second). screenrecord stops while
   the display is off: `state: asleep`, and it starts again by itself when the display comes back.
-* `GET /v1/backends?debug=1`: `streams` entries have `kind: 'jpeg' | 'video'` (video ones also `frames`,
+* `GET /v1/backends?debug=1`: `streams` entries have `kind: 'jpeg' | 'video' | 'audio'` (video ones also `frames`,
   `cachedFrames`, `cachedBytes`, `dropped`, `resyncs`); `screenSources` lists the Android captures (`encoders`
   started, `handovers`, `restarts`, `repairs` of split pictures, `frames`, cache size).
 * The Mac app uses `/video` for devices with the `video` capability and falls back to polling `/frame` when it gets
   404/501, the stream ends with an error, or three connections in a row bring no frame (`PHONEDOCK_VIDEO=0` in the
   app's environment: JPEG frames only).
+
+### Live audio
+
+`GET /v1/devices/:id/audio` streams what the device plays (music, videos, games) while it plays it. It is one long
+response of messages with the same 16-byte header as *Live video* (flags always 0):
+
+| Type | Payload |
+|---|---|
+| 1 `format` | JSON `{ sampleRate, channels, encoding: 's16le' }`, first and before any `pcm`. Android: 48000, 2 |
+| 3 `pcm` | interleaved signed 16-bit little-endian samples, whole frames, 10 to 20 ms at a time; the header's timestamp is when the Mac got them |
+| 4 `state` | JSON `{ state: 'error', code, message }`: last, before the server ends the stream. `audio_unsupported`: the device never can (Android 10 or older); `audio_failed`: try again |
+| 6 `ping` | empty, after a second without anything else |
+
+* **Raw PCM** is 1.5 Mbit/s, nothing over USB or localhost, and needs no codec on either side. Measured on emulators
+  (Android 11, 13, 14 and 16): 30 to 65 ms from an app writing a sound to this response.
+* **Silence isn't sent.** Half a second after the device goes quiet the samples stop and pings take over; they
+  start again with the next sound.
+* **One capture per device**, shared by its listeners. It stops the moment the last one leaves. A listener more than
+  150 ms behind misses sound rather than hearing it late.
+* **Android 11 and later:** the on-device helper records `REMOTE_SUBMIX` as the shell user, as scrcpy does.
+  * The sound moves here: **the phone's own speaker is silent while someone listens**, and plays again afterwards. Apps
+    can't opt out, as they can of Android's playback capture. Calls aren't included.
+  * It works in emulators started with `-no-audio` (all of PhoneDock's): that only turns off the emulator's sound card.
+  * Android keeps a separate media volume for this route, and starts it at a third (32 dB down). The first capture on a
+    device puts it at the maximum; the speaker's own volume isn't touched. After that it is the user's: the volume keys
+    change it while someone listens. (`settings get system volume_music_remote_submix`)
+  * Android 11 only lets an app in front start recording, so a window of the shell's shows for a moment when
+    listening starts. The phone has to be unlocked then. Later versions need neither.
+* **iOS:** the simulator plays its own sound on the Mac, so there is nothing to stream. Real iPhones aren't supported.
+* **Idle sleep:** a phone someone hears stays awake; one with a listener and no sound may sleep.
+* `Backend.audio?(nativeId)` returns an `AudioStream` whose `onPacket` delivers `format` and `pcm` (`src/core/types.ts`).
+* The Mac app plays the device on screen, unless it is muted (⇧⌘M, remembered per device), and goes on while its
+  window is covered. It holds back 60 ms against uneven arrival.
 
 **Matching** (`/find`, `/wait`, `/fill`, MCP `tap text=`): case-insensitive over text, label, value, placeholder and id
 (`match` = contains, exact or regex); `type` matches the role ("Button", "TextField", …). One `/ui` read, so refs in

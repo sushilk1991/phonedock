@@ -69,8 +69,12 @@ export function shQuote(s: string): string { return `'${s.replace(/'/g, `'\\''`)
 
 export const ANDROID_CAPS: Capability[] = [
   'screenshot', 'stream', 'uiTree', 'tap', 'longPress', 'swipe', 'type', 'key', 'install', 'apps', 'launch',
-  'openUrl', 'shell', 'files', 'logs', 'rotate', 'window', 'doubleTap', 'record', 'crashes', 'appData', 'appearance', 'settings', 'trace', 'video', 'unlock', 'touch',
+  'openUrl', 'shell', 'files', 'logs', 'rotate', 'window', 'doubleTap', 'record', 'crashes', 'appData', 'appearance', 'settings', 'trace', 'video', 'audio', 'unlock', 'touch',
 ];
+/** A device's own capabilities: `audio` only where its Android can (API 30+; unknown counts as yes). */
+export function capsForApi(caps: readonly Capability[], api: number | undefined): Capability[] {
+  return caps.filter((c) => c !== 'audio' || !api || api >= 30);
+}
 
 // Read the same overlay that Android Settings uses, including vendor overrides.
 async function fontRange(serial: string): Promise<[number, number] | undefined> {

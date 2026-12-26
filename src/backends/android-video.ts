@@ -368,7 +368,7 @@ export class ScreenSource {
 /** An adb serial, or a way to find it when the stream starts: a real phone is known by its hardware serial, while adb
  *  needs the transport it's on now (over Wi-Fi, ip:port or an mDNS name). */
 export type SerialRef = string | (() => Promise<string>);
-const resolveSerial = (s: SerialRef): Promise<string> => (typeof s === 'string' ? Promise.resolve(s) : s());
+export const resolveSerial = (s: SerialRef): Promise<string> => (typeof s === 'string' ? Promise.resolve(s) : s());
 
 /** Backend.video: one subscription to the serial's shared source. */
 export function adbVideoStream(serial: SerialRef, opts: { maxSize?: number } = {}): VideoStream {

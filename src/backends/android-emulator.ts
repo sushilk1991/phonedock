@@ -17,6 +17,7 @@ import * as A from './android-common.ts';
 import { androidLockState, androidUnlock } from './android-lock.ts';
 import * as T from './android-trace.ts';
 import * as C from './android-clipboard.ts';
+import { adbAudioStream } from './android-audio.ts';
 import { adbFrameStream, adbVideoStream } from './android-video.ts';
 import { DEVICE_PROFILES, deviceProfileById } from '../core/device-profiles.ts';
 import {
@@ -356,7 +357,7 @@ export function toDevice(a: AvdEntry, run: Running | undefined): Device {
     screen: (state === 'running' && run ? A.knownScreen(run.serial) : undefined)
       ?? (width && height ? { width, height, scale: 1, density: +c['hw.lcd.density'] || undefined, orientation: A.orientationOf(width, height) } : undefined),
     spec: spec ?? { backend: ID, name: a.name, cpus: +c['hw.cpu.ncore'] || undefined, ramMB: parseRam(c['hw.ramSize']), width, height, dpi: +c['hw.lcd.density'] || undefined },
-    capabilities: [...backend.capabilities],
+    capabilities: A.capsForApi(backend.capabilities, parseInt(api, 10) || undefined),
     meta: {
       avdHome: a.home, avdDir: a.avdDir, image: c['image.sysdir.1'], tag: c['tag.id'], abi: c['abi.type'],
       ...(run ? { serial: run.serial, consolePort: +run.serial.split('-')[1] } : {}),
@@ -721,12 +722,12 @@ export const backend: Backend & { runningSerial(name: string): Promise<string | 
     rmSync(d, { recursive: true, force: true });
   },
 
-  async openWindow(name: string) {
+  async openWindow(name: string, opts: { silent?: boolean } = {}) {
     const s = await serialFor(name);
     if (!s) { await backend.boot!(name, { headless: false }); return; }
     const scrcpy = which('scrcpy');
     if (!scrcpy) throw new PhoneDockError('The emulator window could not be opened', 'scrcpy_missing', 501, ['Install scrcpy or start the emulator with a window.'], 'scrcpy not found; brew install scrcpy; or boot with {"headless":false} for the emulator window');
-    const c = spawn(scrcpy, ['-s', s, '--window-title', name], { detached: true, stdio: 'ignore', env: { ...toolEnv(), ADB: A.adbPath() } });
+    const c = spawn(scrcpy, ['-s', s, '--window-title', name, ...(opts.silent ? ['--no-audio'] : [])], { detached: true, stdio: 'ignore', env: { ...toolEnv(), ADB: A.adbPath() } });
     c.unref();
   },
 
@@ -764,6 +765,7 @@ export const backend: Backend & { runningSerial(name: string): Promise<string | 
       stop: () => { stopped = true; inner?.stop(); }, restart: () => inner?.restart?.(), requestKeyFrame: () => inner?.requestKeyFrame?.(),
     };
   },
+  audio(name) { return adbAudioStream(() => requireSerial(name)); },
   async uiTree(name) { return A.uiTree(await requireSerial(name)); },
   async tap(name, x, y) { await A.tap(await requireSerial(name), x, y); },
   async longPress(name, x, y, ms) { await A.longPress(await requireSerial(name), x, y, ms); },
