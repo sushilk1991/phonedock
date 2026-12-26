@@ -9,6 +9,16 @@
     <description>Updates for PhoneDock for Mac</description>
     <language>en</language>
     <item>
+      <title>PhoneDock 0.10.4</title>
+      <pubDate>Sat, 26 Dec 2026 17:13:43 GMT</pubDate>
+      <sparkle:version>10004</sparkle:version>
+      <sparkle:shortVersionString>0.10.4</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:releaseNotesLink>https://github.com/sushilk1991/phonedock/releases/tag/v0.10.4</sparkle:releaseNotesLink>
+      <enclosure url="https://github.com/sushilk1991/phonedock/releases/download/v0.10.4/PhoneDock-0.10.4.zip" length="43506397" type="application/octet-stream" sparkle:edSignature="uOfVaCnYvO6mZd2qzqLSZ6KLqQnCN3s/5W3zeD3t9stRz22/yTFqDdQDtYQcNl3oG4MIFCLm4WctyrWf0XswCg=="/>
+    </item>
+    <item>
       <title>PhoneDock 0.10.3</title>
       <pubDate>Sun, 20 Dec 2026 17:41:46 GMT</pubDate>
       <sparkle:version>10003</sparkle:version>
