@@ -426,9 +426,14 @@ r.get('/v1/devices/:id/stream', async (c) => {
   const maxSize = num(c.q('maxSize'), 720)!; const fps = Math.max(1, Math.min(num(c.q('fps'), 15)!, 60));
   const res = c.res;
   res.writeHead(200, { 'Content-Type': 'multipart/x-mixed-replace; boundary=frame', 'Cache-Control': 'no-store', Connection: 'close', Pragma: 'no-cache' });
+  // The boundary goes out right after each picture: browsers show a picture only once they have seen where it ends, and
+  // a still screen sends no next one.
+  res.write('--frame\r\n');
+  let skipped = false;
   const write = (j: Buffer) => {
-    if (res.writableLength > 4 * 1024 * 1024) return; // slow client – drop
-    res.write(`--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${j.length}\r\n\r\n`); res.write(j); res.write('\r\n');
+    skipped = res.writableLength > 4 * 1024 * 1024; // slow client – drop
+    if (skipped) return;
+    res.write(`Content-Type: image/jpeg\r\nContent-Length: ${j.length}\r\n\r\n`); res.write(j); res.write('\r\n--frame\r\n');
   };
   if (!b.stream) {
     // screenshot polling
@@ -442,11 +447,15 @@ r.get('/v1/devices/:id/stream', async (c) => {
   }
   const s = sharedStream(id, maxSize, fps);
   s.viewers++;
-  let last = 0;
-  const onFrame = (j: Buffer) => { const now = Date.now(); if (now - last < 1000 / fps - 5) return; last = now; write(j); };
+  // At most `fps` a second. A picture that comes too soon waits for its turn (the newest one wins): it may be the last
+  // of a movement, and backends send nothing more while the screen is still.
+  let last = 0; let turn: NodeJS.Timeout | undefined;
+  const show = () => { turn = undefined; last = Date.now(); write(s.latest!); };
+  const onFrame = () => { if (turn) return; const wait = last + 1000 / fps - 5 - Date.now(); if (wait <= 0) show(); else turn = setTimeout(show, wait); };
   s.listeners.add(onFrame);
-  if (s.latest) write(s.latest);
-  c.req.on('close', () => { s.listeners.delete(onFrame); s.viewers--; s.lastAccess = Date.now(); });
+  res.on('drain', () => { if (skipped) onFrame(); });
+  if (s.latest) show();
+  c.req.on('close', () => { clearTimeout(turn); s.listeners.delete(onFrame); s.viewers--; s.lastAccess = Date.now(); });
   return HANDLED;
 });
 
