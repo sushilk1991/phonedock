@@ -5,6 +5,8 @@
 // Hardware back does not exist on iOS: key('back') is emulated with a left-edge swipe (x=2pt → 60% width).
 // rotate uses Xcode's `devicectl device orientation` (CoreDevice; simulators included). AXe streams the panel in its
 // natural (portrait) orientation, so a landscape stream is turned upright with ffmpeg; simctl screenshots are upright.
+// Frames: AXe's `bgra` (the framebuffer itself), encoded by ffmpeg. Its `mjpeg` compresses a full-size PNG per frame, a
+// whole CPU core for ~13 fps, so that is only used where bgra can't be (no ffmpeg, two displays, an unknown layout).
 // pinch is not offered: AXe has no multi-touch. hideKeyboard is not offered: there is no reliable dismissal
 // (HID keyboard events make the simulator assume a hardware keyboard and hide the software one, stickily).
 import { iosTextCategory, iosTextScale } from '../core/device-settings.ts';
@@ -26,6 +28,7 @@ import { redactInputValue } from '../core/secrets.ts';
 import {
   JpegSplitter, JsonState, ffmpegBin, finalizeMp4, ipsKind, ipsRender, ipsSummary, ipsTime, parseIps, pngSize, probeVideo, splitArgs, type IpsReport,
 } from './ios-common.ts';
+import { BgraFrames } from './bgra-frames.ts';
 import { abortXctrace, parseLaunchctlPid, startXctrace, stopXctrace } from './ios-trace.ts';
 import { cachedSimslimStatus, clearSimslimStatus, prepareSimslimBoot, resolveSimslimBinary, simslimDeviceAction } from './ios-simslim.ts';
 
@@ -556,14 +559,20 @@ async function typeText(udid: string, text: string): Promise<void> {
 
 // ── streaming ──────────────────────────────────────────────────────────────
 
+/** How long bgra gets to show its first picture (AXe starts in ~0.3 s; far longer on a busy Mac). */
+const RAW_START_MS = 5000;
+
 function startStream(udid: string, opts: { maxSize?: number; fps?: number } = {}): FrameStream {
   const frameCbs: ((j: Buffer, s?: ScreenInfo) => void)[] = []; const endCbs: ((e?: Error) => void)[] = [];
-  let child: ChildProcess | undefined; let turner: ChildProcess | undefined; let stopped = false; let ended = false; let stderr = '';
+  let child: ChildProcess | undefined; let encoder: ChildProcess | undefined; let stopped = false; let ended = false; let stderr = '';
   let gen = 0; let pipe: ScreenInfo | undefined;
-  const end = (err?: Error) => { if (ended) return; ended = true; clearInterval(watch); turnWatchers.get(udid)?.delete(onTurn); for (const cb of endCbs) cb(err); };
+  let raw = !!ffmpegBin(); let rawTimer: NodeJS.Timeout | undefined; let frames: BgraFrames | undefined;
+  const end = (err?: Error) => { if (ended) return; ended = true; gen++; clearInterval(watch); turnWatchers.get(udid)?.delete(onTurn); killPipe(); for (const cb of endCbs) cb(err); };
   const killPipe = () => {
-    for (const c of [child, turner]) if (c && c.exitCode === null) { try { c.kill('SIGTERM'); } catch { /* */ } }
-    child = turner = undefined;
+    clearTimeout(rawTimer); frames?.stop(); frames = undefined;
+    // SIGKILL: ffmpeg waiting for input ignores SIGTERM
+    try { child?.kill('SIGTERM'); encoder?.kill('SIGKILL'); } catch { /* */ }
+    child = encoder = undefined;
   };
   const start = async (fresh: boolean) => {
     const my = ++gen;
@@ -576,21 +585,48 @@ function startStream(udid: string, opts: { maxSize?: number; fps?: number } = {}
     } catch (e) { end(e as Error); return; }
     if (stopped || my !== gen) return;
     pipe = s;
-    const scale = opts.maxSize ? Math.max(0.1, Math.min(1, opts.maxSize / Math.max(s.width, s.height))) : 1;
-    const emit = (j: Buffer) => { if (my === gen) for (const cb of frameCbs) cb(j, s); };
-    const ax = spawn(axePath(), ['stream-video', '--udid', udid, '--format', 'mjpeg', '--fps', String(fps), '--quality', '70', '--scale', scale.toFixed(3)],
+    const scale = (opts.maxSize ? Math.max(0.1, Math.min(1, opts.maxSize / Math.max(s.width, s.height))) : 1).toFixed(3);
+    const useRaw = raw && !captureDisplays.has(udid);
+    let shown = false;
+    const emit = (j: Buffer) => { if (my !== gen) return; shown = true; clearTimeout(rawTimer); for (const cb of frameCbs) cb(j, s); };
+    /** bgra gave no picture (an AXe without it, an unknown layout): AXe's own JPEGs from now on. */
+    const giveUpRaw = () => { raw = false; killPipe(); void start(false).catch((e) => end(e as Error)); };
+    const ax = spawn(axePath(), ['stream-video', '--udid', udid, '--format', useRaw ? 'bgra' : 'mjpeg', '--fps', String(fps), '--quality', '70', '--scale', scale],
       { env: toolEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
     child = ax;
-    const ff = turn ? ffmpegBin() : undefined;
-    if (ff) {
-      // no probing/buffering: each frame comes out as the next one goes in
-      const t = spawn(ff, ['-loglevel', 'error', '-probesize', '32', '-analyzeduration', '0', '-fflags', 'nobuffer', '-flags', 'low_delay',
-        '-f', 'jpeg_pipe', '-i', '-', '-vf', `transpose=${turn}`, '-threads', '1', '-f', 'image2pipe', '-c:v', 'mjpeg', '-q:v', '5', '-'],
+    const encode = (args: string[]) => {
+      const p = spawn(ffmpegBin()!, ['-loglevel', 'error', '-probesize', '32', '-analyzeduration', '0', ...args,
+        '-fps_mode', 'passthrough', '-threads', '1', '-f', 'image2pipe', '-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '5', '-'],
         { env: toolEnv(), stdio: ['pipe', 'pipe', 'ignore'] });
-      turner = t;
-      t.stdin!.on('error', () => { /* EPIPE on restart */ });
+      encoder = p;
+      p.stdin!.on('error', () => { /* EPIPE on restart */ });
+      const failed = (e: Error) => { if (encoder !== p) return; if (useRaw && !shown) giveUpRaw(); else end(e); };
+      p.on('error', failed);
+      p.on('exit', (code) => failed(new Error(`ffmpeg exited ${code} while streaming`)));
       const out = new JpegSplitter(emit);
-      t.stdout!.on('data', (d: Buffer) => out.push(d));
+      p.stdout!.on('data', (d: Buffer) => out.push(d));
+      return p;
+    };
+    if (useRaw) {
+      const [pw, ph] = turn ? [s.height, s.width] : [s.width, s.height];
+      const w = Math.floor(pw * Number(scale)); const h = Math.floor(ph * Number(scale));
+      // One frame at a time to ffmpeg; while it is busy the newest waits, so the last picture of a movement gets out.
+      let busy = false; let next: Buffer | undefined; let enc: ChildProcess | undefined;
+      const feed = (px: Buffer) => {
+        if (busy) { next = px; return; }
+        busy = true;
+        enc!.stdin!.write(px, () => { busy = false; const n = next; next = undefined; if (n && my === gen) feed(n); });
+      };
+      frames = new BgraFrames(w, h, (px, stride) => {
+        if (my !== gen) return;
+        enc ??= encode(['-f', 'rawvideo', '-pixel_format', 'bgra', '-video_size', `${stride / 4}x${h}`, '-i', '-', '-vf', `crop=${w}:${h}:0:0${turn ? `,transpose=${turn}` : ''}`]);
+        feed(px);
+      }, () => { if (my === gen) giveUpRaw(); });
+      const f = frames;
+      ax.stdout!.on('data', (d: Buffer) => { if (my === gen) f.push(d); });
+      rawTimer = setTimeout(() => { if (my === gen && !shown) giveUpRaw(); }, RAW_START_MS);
+    } else if (turn && ffmpegBin()) {
+      const t = encode(['-f', 'jpeg_pipe', '-i', '-', '-vf', `transpose=${turn}`]);
       const into = new JpegSplitter((j) => { if (!t.stdin!.destroyed) t.stdin!.write(j); });
       ax.stdout!.on('data', (d: Buffer) => into.push(d));
     } else {
@@ -599,7 +635,11 @@ function startStream(udid: string, opts: { maxSize?: number; fps?: number } = {}
     }
     ax.stderr!.on('data', (d: Buffer) => { if (stderr.length < 8000) stderr += d.toString(); });
     ax.on('error', (e) => { if (my === gen) end(e); });
-    ax.on('close', (code) => { if (my === gen) end(stopped || code === 0 ? undefined : new Error(`axe stream-video exited ${code}: ${stderr.trim().slice(-500)}`)); });
+    ax.on('close', (code) => {
+      if (my !== gen) return;
+      if (useRaw && !shown) { giveUpRaw(); return; }
+      end(code === 0 ? undefined : new Error(`axe stream-video exited ${code}: ${stderr.trim().slice(-500)}`));
+    });
   };
   /** The screen turned: capture again the right way up (the last frame stays up meanwhile). */
   const restart = () => { if (stopped || ended) return; killPipe(); void start(false).catch((e) => end(e as Error)); };
@@ -612,7 +652,7 @@ function startStream(udid: string, opts: { maxSize?: number; fps?: number } = {}
   return {
     onFrame(cb) { frameCbs.push(cb); },
     onEnd(cb) { endCbs.push(cb); },
-    stop() { stopped = true; gen++; if (child) killPipe(); end(); },
+    stop() { stopped = true; end(); },
     restart() { if (stopped || ended) return; void screenInfoOf(udid, true).then((s) => { if (!pipe || s.orientation !== pipe.orientation) restart(); }, () => undefined); },
   };
 }
