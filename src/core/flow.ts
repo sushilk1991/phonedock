@@ -59,6 +59,7 @@ export type Step = StepBase & (
   | { kind: 'gesture'; gesture: string }
   | { kind: 'alert'; action: 'accept' | 'dismiss' | 'button'; button?: string }
   | { kind: 'sleep'; ms: number }
+  | { kind: 'mark'; name: string }
   | { kind: 'assert_visible' | 'assert_not_visible'; sel: Selector }
   | { kind: 'assert_text'; field: Selector; equals?: string; contains?: string; matches?: string }
   | { kind: 'screenshot'; name: string; baseline?: string; tolerance?: number; comparison?: 'pixel' | 'thumbnail'; pixelThreshold?: number; ignore?: { x: number; y: number; width: number; height: number }[] }
@@ -95,7 +96,7 @@ export class FlowError extends Error {
 
 export const COMMANDS: StepKind[] = ['launch', 'terminate', 'tap', 'long_press', 'double_tap', 'fill', 'type', 'key', 'back', 'home',
   'hide_keyboard', 'scroll_to', 'swipe', 'wait_for', 'set_appearance', 'settings', 'rotate', 'open_url', 'gesture', 'alert', 'sleep',
-  'assert_visible', 'assert_not_visible', 'assert_text', 'screenshot'];
+  'assert_visible', 'assert_not_visible', 'assert_text', 'screenshot', 'mark'];
 const ALIASES: Record<string, StepKind> = {
   launch_app: 'launch', launchApp: 'launch', stop_app: 'terminate', terminate_app: 'terminate', go_back: 'back', press_key: 'key', go_home: 'home',
   type_text: 'type', open: 'open_url', appearance: 'set_appearance', handle_alert: 'alert', wait: 'sleep',
@@ -313,6 +314,7 @@ export function parseStep(raw: unknown): Step {
       throw new Error('alert is accept, dismiss or { button: <label> }');
     }
     case 'sleep': return { ...base, kind, ms: ms(arg, 'sleep') };
+    case 'mark': { if (typeof arg !== 'string' || !arg.trim()) throw new Error('mark needs a non-empty name'); return { ...base, kind, name: arg.trim() }; }
     case 'assert_visible': case 'assert_not_visible': return { ...base, kind, sel: selector(arg) };
     case 'assert_text': {
       if (!o) throw new Error('assert_text needs { field: <selector>, equals | contains | matches: … }');
@@ -406,6 +408,7 @@ export function stepOut(s: Step): unknown {
     case 'gesture': body = s.gesture; break;
     case 'alert': body = s.action === 'button' ? { button: s.button } : s.action; break;
     case 'sleep': body = s.ms; break;
+    case 'mark': body = s.name; break;
     case 'assert_visible': case 'assert_not_visible': body = selectorOut(s.sel); break;
     case 'assert_text': body = { field: selectorOut(s.field), ...(s.equals !== undefined ? { equals: s.equals } : {}), ...(s.contains !== undefined ? { contains: s.contains } : {}), ...(s.matches !== undefined ? { matches: s.matches } : {}) }; break;
     case 'screenshot': body = s.baseline || s.tolerance !== undefined || s.comparison || s.pixelThreshold !== undefined || s.ignore ? { name: s.name, ...(s.baseline ? { baseline: s.baseline } : {}), ...(s.tolerance !== undefined ? { tolerance: s.tolerance } : {}), ...(s.comparison ? { comparison: s.comparison } : {}), ...(s.pixelThreshold !== undefined ? { pixelThreshold: s.pixelThreshold } : {}), ...(s.ignore ? { ignore: s.ignore } : {}) } : s.name; break;
@@ -475,6 +478,7 @@ export function describeStep(s: Step): string {
     case 'gesture': return `gesture ${s.gesture}`;
     case 'alert': return `alert ${s.action === 'button' ? `button ${JSON.stringify(s.button)}` : s.action}`;
     case 'sleep': return `sleep ${s.ms} ms`;
+    case 'mark': return `mark ${JSON.stringify(s.name)}`;
     case 'assert_visible': case 'assert_not_visible': return `${s.kind} ${sel(s.sel)}`;
     case 'assert_text': return `assert_text ${sel(s.field)} ${s.equals !== undefined ? `= ${JSON.stringify(s.equals)}` : s.contains !== undefined ? `contains ${JSON.stringify(s.contains)}` : `matches /${s.matches}/`}`;
     case 'screenshot': return `screenshot ${s.name}${s.baseline ? ` vs ${s.baseline}` : ''}`;
@@ -686,6 +690,8 @@ export function redactFlowStep(step: Step, secrets: readonly string[]): Step {
         name: scrub(step.name),
         ...(step.baseline !== undefined ? { baseline: scrub(step.baseline) } : {}),
       };
+    case 'mark':
+      return { ...step, ...baseLabel, name: scrub(step.name) };
     case 'settings':
       return { ...step, ...baseLabel, settings: redactSecretStrings(step.settings, secrets) };
     default:
@@ -1101,6 +1107,7 @@ export function toMaestro(f: Flow): { text: string; unsupported: string[] } {
         else no(s, 'Maestro has no accept/dismiss for system prompts; tap the button by its text');
         break;
       case 'sleep': no(s, 'Maestro has no plain sleep; use extendedWaitUntil or waitForAnimationToEnd'); break;
+      case 'mark': no(s, 'Maestro has no video timestamp marks'); break;
       case 'assert_visible': case 'assert_not_visible': {
         const sel = maestroSel(s.sel, notes); if (sel === undefined) { no(s, notes.pop()!); break; }
         cmd(s, { [s.kind === 'assert_visible' ? 'assertVisible' : 'assertNotVisible']: sel }, notes); break;

@@ -2,8 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
-import { parseFlow } from './flow.ts';
+import { basename, dirname, join } from 'node:path';
+import { describeStep, parseFlow } from './flow.ts';
 import { junitXml, runFlow, runFlowFiles, screenNow, type FlowClient } from './flow-runner.ts';
 import { formatRunMarkdown, sha256Hex, toRunSummary, validateRunRecord } from './run-store.ts';
 import type { ElementMatch, RunRecord } from './types.ts';
@@ -702,5 +702,108 @@ test('runner: a phone someone else now holds fails the flow; a renewal that mere
     assert.equal(r.status, 'fail');
     assert.match(r.message ?? '', /lost the lease/);
     assert.ok(n >= 3, `renewed again after the blip (${n})`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+test('flow: mark step parses a non-empty string name and rejects invalid marks', () => {
+  const flow = parseFlow('name: Marks\nsteps:\n  - mark: Hero loaded\n  - sleep: 5\n');
+  assert.deepEqual(flow.steps[0], { kind: 'mark', name: 'Hero loaded' });
+  assert.equal(describeStep(flow.steps[0]), 'mark "Hero loaded"');
+  for (const bad of [
+    'steps:\n  - mark:\n',
+    'steps:\n  - mark: "   "\n',
+    'steps:\n  - mark: 42\n',
+    'steps:\n  - mark: { name: Hero }\n',
+  ]) {
+    assert.throws(() => parseFlow(bad), /mark (needs|must)/, bad);
+  }
+});
+
+test('runner: mark steps record timings and write a <video>.marks.json sidecar next to a recorded MP4', async () => {
+  const { c } = fakeApp(); const dir = tmp();
+  const videoPath = join(dir, 'recording.mp4');
+  let startedAt = new Date().toISOString();
+  let started = 0, stopped = 0;
+  c.startRecording = async () => {
+    started++;
+    writeFileSync(videoPath, 'fake mp4');
+    startedAt = new Date().toISOString();
+    return { ok: true, active: true, path: videoPath, startedAt, maxSeconds: 300 };
+  };
+  c.stopRecording = async () => { stopped++; return { ok: true, path: videoPath, sizeBytes: 8, durationSec: 1.2 }; };
+  try {
+    const flow = parseFlow('name: Marks\nsteps:\n  - mark: Intro\n  - sleep: 60\n  - mark: Hero loaded\n');
+    const r = await runFlow(c, flow, { deviceId: 'd', artifactsDir: join(dir, 'artifacts'), settle: false, recordVideo: true });
+    assert.equal(r.status, 'pass', r.message ?? '');
+    assert.equal(started, 1); assert.equal(stopped, 1);
+    assert.equal(r.marks?.length, 2);
+    const [a, b] = r.marks!;
+    assert.deepEqual(a, {
+      name: 'Intro', atSeconds: a.atMs / 1000, atMs: a.atMs, stepIndex: 1, wallTime: a.wallTime,
+    });
+    assert.equal(b.name, 'Hero loaded');
+    assert.equal(b.stepIndex, 3);
+    assert.equal(b.atSeconds, b.atMs / 1000);
+    assert.ok(a.atMs >= 0 && a.atMs < 1000, `first mark at ${a.atMs} ms`);
+    assert.ok(b.atMs - a.atMs >= 40, `sleep should elapse between marks (${a.atMs} → ${b.atMs})`);
+    assert.ok(Number.isFinite(Date.parse(a.wallTime)) && Number.isFinite(Date.parse(b.wallTime)));
+    assert.deepEqual(r.video, {
+      recording: true, startedAt, path: videoPath, marksFile: `${videoPath}.marks.json`, durationSec: 1.2, sizeBytes: 8,
+    });
+    const sidecarPath = `${videoPath}.marks.json`;
+    assert.ok(existsSync(sidecarPath));
+    assert.equal(dirname(sidecarPath), dirname(videoPath));
+    const sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8')) as {
+      schemaVersion: number; video: Record<string, unknown>; flow: Record<string, unknown>; marks: typeof r.marks;
+    };
+    assert.equal(sidecar.schemaVersion, 1);
+    assert.deepEqual(sidecar.video, { path: videoPath, startedAt, durationSec: 1.2, sizeBytes: 8 });
+    assert.deepEqual(sidecar.flow, { name: 'Marks', startedAt: r.startedAt });
+    assert.deepEqual(sidecar.marks, r.marks);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('runner: an external recording start timestamp times marks against the MP4 and emits its sidecar', async () => {
+  const { c } = fakeApp(); const dir = tmp();
+  const videoPath = join(dir, 'existing.mp4');
+  const startedAtMs = Date.now() - 2000;
+  try {
+    const flow = parseFlow('name: External marks\nsteps:\n  - mark: Early\n  - sleep: 50\n  - mark: Later\n');
+    const r = await runFlow(c, flow, {
+      deviceId: 'd', artifactsDir: join(dir, 'artifacts'), settle: false,
+      recordingStartedAt: new Date(startedAtMs).toISOString(), videoPath,
+    });
+    assert.equal(r.status, 'pass', r.message ?? '');
+    assert.equal(r.marks?.length, 2);
+    assert.ok(r.marks![0].atMs >= 2000 && r.marks![0].atMs < 6000, `started ${r.marks![0].atMs} ms after recording`);
+    assert.ok(r.marks![1].atMs - r.marks![0].atMs >= 30);
+    assert.equal(r.video?.recording, true);
+    assert.equal(r.video?.path, videoPath);
+    const sidecarPath = `${videoPath}.marks.json`;
+    assert.equal(r.video?.marksFile, sidecarPath);
+    const sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8'));
+    assert.equal(sidecar.video.path, videoPath);
+    assert.equal(sidecar.video.startedAt, new Date(startedAtMs).toISOString());
+    assert.deepEqual(sidecar.marks, r.marks);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('runner: without a video recording, mark steps still succeed and report timings from flow start', async () => {
+  const { c } = fakeApp(); const dir = tmp();
+  try {
+    const flow = parseFlow('name: Silent marks\nsteps:\n  - mark: Begin\n  - sleep: 50\n  - mark: End\n');
+    const r = await runFlow(c, flow, { deviceId: 'd', artifactsDir: join(dir, 'artifacts'), settle: false });
+    assert.equal(r.status, 'pass', r.message ?? '');
+    assert.deepEqual(r.steps.map((s) => s.status), ['pass', 'pass', 'pass']);
+    assert.equal(r.marks?.length, 2);
+    assert.equal(r.marks![0].name, 'Begin');
+    assert.equal(r.marks![1].name, 'End');
+    assert.deepEqual(r.marks!.map((m) => m.stepIndex), [1, 3]);
+    assert.ok(r.marks![0].atMs >= 0 && r.marks![0].atMs < 1000);
+    assert.ok(r.marks![1].atMs - r.marks![0].atMs >= 30);
+    assert.deepEqual(r.video, { recording: false, startedAt: r.startedAt });
+    assert.equal(r.video?.path, undefined);
+    assert.equal(r.video?.marksFile, undefined);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -23,12 +23,42 @@ import {
 export type FlowClient = Pick<PhoneDockClient, 'owner' | 'device' | 'lease' | 'releaseLease' | 'launch' | 'terminate' | 'openUrl' | 'setAppearance'
   | 'setSettings' | 'rotate' | 'systemGesture' | 'handleAlert' | 'find' | 'waitFor' | 'fill' | 'tap' | 'longPress' | 'doubleTap' | 'swipe' | 'swipeDirection'
   | 'type' | 'key' | 'goBack' | 'hideKeyboard' | 'scrollTo' | 'screenshot' | 'uiText' | 'ui' | 'logs'>
-  & Partial<Pick<PhoneDockClient, 'apps' | 'appInfo' | 'saveRun'>>;
+  & Partial<Pick<PhoneDockClient, 'apps' | 'appInfo' | 'saveRun' | 'startRecording' | 'stopRecording'>>;
 
 export type StepStatus = 'pass' | 'fail' | 'warn' | 'skip';
 export interface StepResult {
   index: number; step: Step; description: string; status: StepStatus; ms: number; message?: string;
   beforeScreenshot?: string; screenshot?: string; actionPoint?: { x: number; y: number };
+}
+export interface VideoMark {
+  name: string;
+  /** Exact elapsed seconds from the recording start (or flow start when no video is recording). */
+  atSeconds: number;
+  /** Exact elapsed milliseconds from the recording start (or flow start when no video is recording). */
+  atMs: number;
+  /** 1-based flow step index of the `mark:` step. */
+  stepIndex: number;
+  /** ISO 8601 wall-clock time when the mark was recorded. */
+  wallTime: string;
+}
+export interface FlowVideo {
+  /** True when a video recording was active (runner-started or supplied via recordingStartedAt). */
+  recording: boolean;
+  /** Recording start (or flow start without a recording), ISO 8601. */
+  startedAt: string;
+  /** Saved MP4 path, when known. */
+  path?: string;
+  /** `<video>.marks.json` sidecar path, when written. */
+  marksFile?: string;
+  durationSec?: number;
+  sizeBytes?: number;
+  warning?: string;
+}
+export interface VideoMarksFile {
+  schemaVersion: 1;
+  video: { path: string; startedAt: string; durationSec?: number; sizeBytes?: number; warning?: string };
+  flow: { name: string; file?: string; startedAt: string };
+  marks: VideoMark[];
 }
 export interface FlowResult {
   name: string; file?: string; status: 'pass' | 'fail' | 'skip';
@@ -36,6 +66,10 @@ export interface FlowResult {
   message?: string;
   steps: StepResult[]; ms: number; attempts: number; startedAt: string;
   artifacts?: string; device?: string; report?: string;
+  /** Video marks recorded by `mark:` steps, relative to recording start (or flow start without a recording). */
+  marks?: VideoMark[];
+  /** Video metadata for the run (recording path/start, sidecar path and duration when available). */
+  video?: FlowVideo;
   /** Recorded run manifest ID (schemaVersion: 1 under stateDir('runs')). */
   runId?: string;
 }
@@ -71,6 +105,14 @@ export interface RunOptions {
   recordRun?: boolean;
   /** Optional local runs directory override when FlowClient has no saveRun() (primarily for unit tests). */
   runsDir?: string;
+  /** Record the flow's screen to an MP4 (default false). Uses startRecording/stopRecording on the client. */
+  recordVideo?: boolean;
+  /** Maximum recording length in seconds when recordVideo is true (default the daemon's 300). */
+  recordMaxSeconds?: number;
+  /** Start time of an already-running recording (ISO string or epoch ms); marks are measured from it. */
+  recordingStartedAt?: string | number;
+  /** Path of the saved MP4 for an already-running recording (or to attach marks to). */
+  videoPath?: string;
   signal?: AbortSignal;
 }
 
@@ -83,6 +125,15 @@ const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(
 export const displayPath = (p: string) => { const r = relative(process.cwd(), p); return r && !r.startsWith('..') ? r : resolve(p); };
 const errInfo = (e: unknown) => e as { message?: string; code?: string; detail?: string; hints?: string[]; status?: number };
 const FLOW_FILE = /\.(ya?ml|json)$/i;
+interface ActiveVideo {
+  path?: string; startedAt: string; startedAtMs: number; recording: boolean; owned: boolean; stopped?: boolean;
+  durationSec?: number; sizeBytes?: number; warning?: string;
+}
+function parseTimeMs(v: string | number | undefined): number | undefined {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : undefined;
+  if (typeof v === 'string' && v.trim()) { const ms = Date.parse(v); return Number.isFinite(ms) ? ms : undefined; }
+  return undefined;
+}
 
 /** Expand files and directories (recursively: *.yaml, *.yml, *.json; Maestro exports *.maestro.yaml skipped), sorted. */
 export function collectFlowFiles(paths: string[]): string[] {
@@ -195,6 +246,8 @@ function redactFlowResult(res: FlowResult, secrets: readonly string[]): FlowResu
     name: redactText(res.name, secrets),
     ...(res.device !== undefined ? { device: redactText(res.device, secrets) } : {}),
     ...(res.message !== undefined ? { message: redactText(res.message, secrets) } : {}),
+    ...(res.marks ? { marks: res.marks.map((m) => ({ ...m, name: redactText(m.name, secrets) })) } : {}),
+    ...(res.video ? { video: { ...res.video, ...(res.video.warning ? { warning: redactText(res.video.warning, secrets) } : {}) } } : {}),
     steps: res.steps.map((s) => {
       const { kind, ...rest } = s.step;
       return {
@@ -429,19 +482,56 @@ async function attemptFlow(c: FlowClient, flowIn: Flow, o: RunOptions, attempt: 
   }, renewEvery);
   renewTimer.unref?.();
   const lostStep = (i: number, s: Step): StepResult => ({ index: i + 1, step: redactLaunchStep(s), description: describeStep(s), status: 'fail', ms: 0, message: `lost the lease on ${device!.name}: ${leaseLost}` });
+  let video: ActiveVideo | undefined;
+  const marks: VideoMark[] = [];
+  const stopOwnedVideo = async () => {
+    if (!video?.owned || video.stopped) return;
+    video.stopped = true;
+    try {
+      const stopped = await c.stopRecording!(device!.id);
+      if (stopped.path) video.path = stopped.path;
+      if (typeof stopped.durationSec === 'number') video.durationSec = stopped.durationSec;
+      if (typeof stopped.sizeBytes === 'number') video.sizeBytes = stopped.sizeBytes;
+      if (stopped.warning) video.warning = stopped.warning;
+    } catch (e) { video.warning = `stopRecording failed: ${errInfo(e).message}`; }
+  };
   try {
+    if (o.recordVideo) {
+      if (!c.startRecording || !c.stopRecording) {
+        return { result: { ...base, status: 'fail', message: 'Video recording is not supported by this client (startRecording/stopRecording missing)', ms: Date.now() - t0 }, device };
+      }
+      try {
+        const started = await c.startRecording(device.id, o.recordMaxSeconds !== undefined ? { maxSeconds: o.recordMaxSeconds } : {});
+        const startMs = parseTimeMs(started.startedAt) ?? Date.now();
+        video = { path: started.path ?? o.videoPath, startedAt: new Date(startMs).toISOString(), startedAtMs: startMs, recording: true, owned: true };
+      } catch (e) {
+        return { result: { ...base, status: 'fail', message: `Could not start recording on ${device.name}: ${errInfo(e).message}`, ms: Date.now() - t0 }, device };
+      }
+    } else if (o.recordingStartedAt !== undefined) {
+      const startMs = parseTimeMs(o.recordingStartedAt);
+      if (startMs === undefined) {
+        return { result: { ...base, status: 'fail', message: 'recordingStartedAt must be an ISO time or epoch milliseconds', ms: Date.now() - t0 }, device };
+      }
+      video = { path: o.videoPath, startedAt: new Date(startMs).toISOString(), startedAtMs: startMs, recording: true, owned: false };
+    }
+    const markOriginMs = video?.recording ? video.startedAtMs : t0;
     for (let i = 0; i < steps.length; i++) {
       const s = steps[i]; const safeStep = redactLaunchStep(s); const desc = describeStep(s); const st = Date.now();
       if (o.signal?.aborted) { results.push({ index: i + 1, step: safeStep, description: desc, status: 'skip', ms: 0, message: 'cancelled' }); continue; }
       if (failed) { results.push({ index: i + 1, step: safeStep, description: desc, status: 'skip', ms: 0 }); continue; }
       if (leaseLost) { failed = lostStep(i, s); results.push(failed); log(stepLine(failed, steps.length)); continue; }
       let r: StepResult;
-      const record = o.captureSteps && !['assert_visible', 'assert_not_visible', 'assert_text', 'sleep', 'wait_for', 'screenshot'].includes(s.kind);
+      const record = o.captureSteps && !['assert_visible', 'assert_not_visible', 'assert_text', 'sleep', 'wait_for', 'screenshot', 'mark'].includes(s.kind);
       const beforeScreenshot = record ? await capture(i + 1, 'before') : undefined;
+      const markNow = s.kind === 'mark' ? Date.now() : 0;
       try {
         ctx.lastShot = undefined; ctx.actionPoint = undefined;
         const note = await ctx.run(s);
         r = { index: i + 1, step: safeStep, description: desc, status: 'pass', ms: Date.now() - st, ...(note ? { message: note } : {}), ...(ctx.lastShot ? { screenshot: ctx.lastShot } : {}) };
+        if (s.kind === 'mark') {
+          const atMs = Math.max(0, markNow - markOriginMs);
+          marks.push({ name: s.name, atSeconds: atMs / 1000, atMs, stepIndex: i + 1, wallTime: new Date(markNow).toISOString() });
+        }
       } catch (e) {
         const msg = e instanceof StepFailure ? e.message : ctx.explain(s, e);
         r = { index: i + 1, step: safeStep, description: desc, status: s.optional ? 'warn' : 'fail', ms: Date.now() - st, message: msg };
@@ -454,8 +544,30 @@ async function attemptFlow(c: FlowClient, flowIn: Flow, o: RunOptions, attempt: 
       log(stepLine(r, steps.length));
     }
     await renewing;
+    await stopOwnedVideo();
     if (leaseLost && !failed && steps.length) { failed = lostStep(steps.length - 1, steps[steps.length - 1]); failed.message = `${failed.message} (during or after the last step)`; }
-    const res: FlowResult = { ...base, steps: results, ms: Date.now() - t0, status: failed ? 'fail' : 'pass', ...(failed ? { message: `step ${failed.index} (${failed.description}): ${failed.message}` } : {}) };
+    const videoMeta: FlowVideo | undefined = video
+      ? { recording: video.recording, startedAt: video.startedAt, ...(video.path ? { path: video.path } : {}), ...(video.durationSec !== undefined ? { durationSec: video.durationSec } : {}), ...(video.sizeBytes !== undefined ? { sizeBytes: video.sizeBytes } : {}), ...(video.warning ? { warning: redactText(video.warning, secrets) } : {}) }
+      : marks.length ? { recording: false, startedAt } : undefined;
+    if (video?.path) {
+      const marksFile = `${video.path}.marks.json`;
+      const sidecar: VideoMarksFile = {
+        schemaVersion: 1,
+        video: { path: video.path, startedAt: video.startedAt, ...(video.durationSec !== undefined ? { durationSec: video.durationSec } : {}), ...(video.sizeBytes !== undefined ? { sizeBytes: video.sizeBytes } : {}), ...(video.warning ? { warning: redactText(video.warning, secrets) } : {}) },
+        flow: { name: redactText(flowIn.name, secrets), ...(flowIn.file ? { file: flowIn.file } : {}), startedAt },
+        marks: marks.map((m) => ({ ...m, name: redactText(m.name, secrets) })),
+      };
+      try {
+        mkdirSync(dirname(video.path), { recursive: true });
+        writeFileSync(marksFile, JSON.stringify(sidecar, null, 2) + '\n');
+        if (videoMeta) videoMeta.marksFile = marksFile;
+      } catch (e) {
+        const warning = `could not write ${marksFile}: ${errInfo(e).message}`;
+        if (videoMeta) videoMeta.warning = redactText(warning, secrets);
+        log(`  note: ${warning}`);
+      }
+    }
+    const res: FlowResult = { ...base, steps: results, ms: Date.now() - t0, status: failed ? 'fail' : 'pass', ...(failed ? { message: `step ${failed.index} (${failed.description}): ${failed.message}` } : {}), marks, ...(videoMeta ? { video: videoMeta } : {}) };
     if (failed) {
       const notRun = results.filter((r) => r.status === 'skip').length;
       if (notRun) log(`${' '.repeat(10 + String(steps.length).length)}(${notRun} later step${notRun === 1 ? '' : 's'} not run)`);
@@ -474,6 +586,7 @@ async function attemptFlow(c: FlowClient, flowIn: Flow, o: RunOptions, attempt: 
     return { result: res, device, app, targetAppId };
   } finally {
     // Keep the lease through evidence capture and app provenance lookup; a different owner must not alter the device first.
+    if (video?.owned && !video.stopped) await stopOwnedVideo().catch(() => {});
     clearInterval(renewTimer); await renewing;
     if (!held) await c.releaseLease(device.id).catch(() => {});
   }
@@ -637,6 +750,7 @@ class Ctx {
         return;
       }
       case 'sleep': await sleep(s.ms); return;
+      case 'mark': return;
       case 'assert_visible': await this.locate(s.sel, to); return;
       case 'assert_not_visible': {
         try { await c.waitFor(id, { until: 'gone', ...findQuery(s.sel), timeoutMs: to }); }
