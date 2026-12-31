@@ -40,6 +40,8 @@ export interface VideoMark {
   stepIndex: number;
   /** ISO 8601 wall-clock time when the mark was recorded. */
   wallTime: string;
+  /** Flow that recorded the mark; set when a sidecar merges marks from several flows sharing one video. */
+  flowName?: string;
 }
 export interface FlowVideo {
   /** True when a video recording was active (runner-started or supplied via recordingStartedAt). */
@@ -58,6 +60,8 @@ export interface VideoMarksFile {
   schemaVersion: 1;
   video: { path: string; startedAt: string; durationSec?: number; sizeBytes?: number; warning?: string };
   flow: { name: string; file?: string; startedAt: string };
+  /** All flows whose marks are in this sidecar (present when more than one flow shares the video). */
+  flows?: { name: string; file?: string; startedAt: string }[];
   marks: VideoMark[];
 }
 export interface FlowResult {
@@ -832,9 +836,61 @@ async function saveArtifacts(c: FlowClient, device: Device, flow: Flow, res: Flo
 // ── many flows, JUnit ──────────────────────────────────────────────────────
 export interface SuiteResult { flows: FlowResult[]; passed: number; failed: number; skipped: number; ms: number; artifactsDir: string; report?: string }
 
+interface SuiteSidecarFlow {
+  meta: { name: string; file?: string; startedAt: string };
+  video: VideoMarksFile['video'];
+  marks: VideoMark[];
+}
+/** Merge marks into `<video>.marks.json` when more than one flow in the suite shares the same video path. */
+function mergeSuiteVideoSidecar(r: FlowResult, sidecars: Map<string, SuiteSidecarFlow[]>, log: (line: string) => void): void {
+  const video = r.video; const path = video?.path; const marksFile = video?.marksFile;
+  if (!video || !path || !marksFile) return;
+  const meta: VideoMarksFile['flow'] = { name: r.name, ...(r.file ? { file: r.file } : {}), startedAt: r.startedAt };
+  const videoMeta: VideoMarksFile['video'] = {
+    path, startedAt: video.startedAt,
+    ...(video.durationSec !== undefined ? { durationSec: video.durationSec } : {}),
+    ...(video.sizeBytes !== undefined ? { sizeBytes: video.sizeBytes } : {}),
+    ...(video.warning ? { warning: video.warning } : {}),
+  };
+  const flow: SuiteSidecarFlow = { meta, video: videoMeta, marks: r.marks ?? [] };
+  const prior = sidecars.get(path);
+  if (!prior) { sidecars.set(path, [flow]); return; }
+  const all = [...prior, flow];
+  sidecars.set(path, all);
+  const first = all[0];
+  const latest = (pick: (v: VideoMarksFile['video']) => string | number | undefined) => {
+    for (let i = all.length - 1; i >= 0; i--) { const v = pick(all[i].video); if (v !== undefined) return v; }
+    return undefined;
+  };
+  const durationSec = latest((v) => v.durationSec);
+  const sizeBytes = latest((v) => v.sizeBytes);
+  const warning = latest((v) => v.warning);
+  const sidecar: VideoMarksFile = {
+    schemaVersion: 1,
+    video: {
+      path, startedAt: first.video.startedAt,
+      ...(typeof durationSec === 'number' ? { durationSec } : {}),
+      ...(typeof sizeBytes === 'number' ? { sizeBytes } : {}),
+      ...(typeof warning === 'string' ? { warning } : {}),
+    },
+    flow: first.meta,
+    flows: all.map((f) => f.meta),
+    marks: all.flatMap((f) => f.marks.map((m) => ({ ...m, flowName: f.meta.name }))),
+  };
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(marksFile, JSON.stringify(sidecar, null, 2) + '\n');
+  } catch (e) {
+    const msg = `could not write ${marksFile}: ${errInfo(e).message}`;
+    if (r.video) r.video.warning = msg;
+    log(`  note: ${msg}`);
+  }
+}
+
 /** Load and run flow files in order. Files that don't parse fail (a broken flow must not pass CI). */
 export async function runFlowFiles(c: FlowClient, files: string[], o: RunOptions): Promise<SuiteResult> {
   const t0 = Date.now(); const flows: FlowResult[] = []; const log = o.log ?? (() => {});
+  const sidecars = new Map<string, SuiteSidecarFlow[]>();
   for (const f of files) {
     if (o.signal?.aborted) break;
     let flow: Flow;
@@ -863,6 +919,7 @@ export async function runFlowFiles(c: FlowClient, files: string[], o: RunOptions
       log(redactText(`SKIP  ${flow.name}: for ${flow.platform}`, secrets)); continue;
     }
     const r = await runFlow(c, flow, { ...o, rawSource: rawBytes });
+    mergeSuiteVideoSidecar(r, sidecars, log);
     flows.push(r);
     const at = r.steps.find((s) => s.status === 'fail');
     const how = r.status === 'pass' ? `${r.steps.length} steps` : at ? `failed at step ${at.index} of ${r.steps.length}` : 'did not run';

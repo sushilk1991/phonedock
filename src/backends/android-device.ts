@@ -267,7 +267,7 @@ export const backend: Backend & {
   async foregroundApp(s) { return A.foregroundApp(await requireOnline(s)); },
   async listCrashes(s, o) { return A.listCrashes(await requireOnline(s), o); },
   async getCrash(s, id) { return A.getCrash(await requireOnline(s), id); },
-  async startRecording(s, out, o) { await A.startRecording(await requireOnline(s), out, o); },
+  async startRecording(s, out, o) { return A.startRecording(await requireOnline(s), out, o); },
   async stopRecording(s) { return A.stopRecording(await requireOnline(s)); },
   async exportAppData(s, pkg, dir) { await A.exportAppData(await requireOnline(s), pkg, dir); },
   async importAppData(s, pkg, dir) { await A.importAppData(await requireOnline(s), pkg, dir); },

@@ -1588,24 +1588,31 @@ export const backend: Backend & {
       // a placeholder holds the slot while the stream starts (a second start gets 'busy')
       recordings.set(nid, { outPath, tmp });
       try {
-        if (await deps.capable()) { recordings.set(nid, { outPath, tmp, hevc: await startHevcRecording(udid, outPath, { maxSeconds }, deps) }); return; }
+        if (await deps.capable()) {
+          const hevc = await startHevcRecording(udid, outPath, { maxSeconds }, deps);
+          recordings.set(nid, { outPath, tmp, hevc });
+          return new Date(hevc.startedAt).toISOString();
+        }
       } catch { /* stream_busy, no helper, no key frame: the older ways below */ }
       recordings.delete(nid);
     }
     if (udid && !noScreenRecord.has(udid)) {
       const dest = join(tmp, 'rec.mp4'); const jsonOut = join(tmp, 'out.json');
+      const captureStartedAt = Date.now();
       const child = spawn('xcrun', ['devicectl', 'device', 'capture', 'screen-record', '--device', udid, '--destination', dest, '--codec', 'h264',
         '--duration', String(maxSeconds), '--json-output', jsonOut, '--quiet'], { env: toolEnv(), stdio: ['ignore', 'ignore', 'pipe'] });
       let stderr = ''; child.stderr!.on('data', (d: Buffer) => { if (stderr.length < 8000) stderr += d.toString(); });
       const exited = new Promise<number | null>((res) => { child.on('close', (code) => res(code)); child.on('error', () => res(-1)); });
       const early = await Promise.race([exited, new Promise<'running'>((res) => setTimeout(() => res('running'), 4000))]);
-      if (early === 'running') { recordings.set(nid, { outPath, tmp, dest, child, exited }); return; }
+      if (early === 'running') { recordings.set(nid, { outPath, tmp, dest, child, exited }); return new Date(captureStartedAt).toISOString(); }
       let msg = stderr.trim();
       try { const j = JSON.parse(readFileSync(jsonOut, 'utf8')); msg = j?.error?.userInfo?.NSLocalizedDescription?.string ?? msg; } catch { /* no json */ }
       if (!/not supported/i.test(msg)) { rmSync(tmp, { recursive: true, force: true }); throw devicectlError(['device', 'capture', 'screen-record'], msg || `exit ${early}`); }
       noScreenRecord.add(udid);
     }
-    recordings.set(nid, { outPath, tmp, shots: new ScreenshotRecorder(() => screenshotAny(nid), maxSeconds, 100) });
+    const shots = new ScreenshotRecorder(() => screenshotAny(nid), maxSeconds, 100);
+    recordings.set(nid, { outPath, tmp, shots });
+    return new Date(shots.startedAt).toISOString();
   },
 
   async stopRecording(nid) {

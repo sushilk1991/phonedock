@@ -1083,22 +1083,25 @@ interface AndroidRecording {
 }
 const recordings = new Map<string, AndroidRecording>();
 
-export async function startRecording(serial: string, outPath: string, opts: { maxSeconds?: number; emulator?: boolean } = {}): Promise<void> {
+export async function startRecording(serial: string, outPath: string, opts: { maxSeconds?: number; emulator?: boolean } = {}): Promise<string> {
   const prev = recordings.get(serial);
   if (prev && !prev.done) throw new PhoneDockError('A recording is already running on this device', 'busy', 409, ['Stop it first']);
   recordings.delete(serial);
   const maxSeconds = Math.max(1, Math.min(Math.round(opts.maxSeconds ?? 180), 180));
   mkdirSync(dirname(outPath), { recursive: true });
   const tmp = mkdtempSync(join(tmpdir(), 'pd-adbrec-'));
-  const base = { serial, outPath, tmp, startedAt: Date.now(), maxSeconds };
+  const base = { serial, outPath, tmp, maxSeconds };
   let rec: AndroidRecording | undefined;
+  let captureStartedAt = Date.now();
   if (opts.emulator && ffmpegPath()) {
     const webm = join(tmp, 'rec.webm');
+    captureStartedAt = Date.now();
     const r = await adb(serial, ['emu', 'screenrecord', 'start', '--time-limit', String(maxSeconds), webm], { allowFail: true, timeoutMs: 15_000 });
-    if (/^OK/m.test(r.stdout) && !/KO/.test(r.stdout)) rec = { ...base, mode: 'emu', webm };
+    if (/^OK/m.test(r.stdout) && !/KO/.test(r.stdout)) rec = { ...base, startedAt: captureStartedAt, mode: 'emu', webm };
   }
   if (!rec) {
     const remote = `/sdcard/pd-rec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`;
+    captureStartedAt = Date.now();
     const child = spawn(adbPath(), ['-s', serial, 'shell', 'screenrecord', '--time-limit', String(maxSeconds), '--bit-rate', '8000000', remote],
       { env: toolEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
     let out = ''; const grab = (d: Buffer) => { if (out.length < 8000) out += d.toString(); };
@@ -1109,12 +1112,13 @@ export async function startRecording(serial: string, outPath: string, opts: { ma
       rmSync(tmp, { recursive: true, force: true });
       throw new PhoneDockError("Couldn’t start recording", 'record_failed', 500, ["Make sure the screen is on and unlocked."], [`screenrecord failed to start (exit ${early}): ${out.trim().slice(-500)}`, ...['Is the screen on and unlocked? Secure windows cannot be recorded']].filter(Boolean).join('\n'));
     }
-    rec = { ...base, mode: 'device', remote, child, exited };
+    rec = { ...base, startedAt: captureStartedAt, mode: 'device', remote, child, exited };
   }
   // Finalize on our own once the time limit has passed, so the file exists even if nobody calls stop.
   rec.timer = setTimeout(() => { void finalizeRecording(rec!).catch(() => undefined); }, (maxSeconds + 3) * 1000);
   rec.timer.unref?.();
   recordings.set(serial, rec);
+  return new Date(captureStartedAt).toISOString();
 }
 
 async function waitStable(file: string, timeoutMs: number): Promise<void> {

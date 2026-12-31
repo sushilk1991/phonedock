@@ -798,7 +798,7 @@ export const backend: Backend & { runningSerial(name: string): Promise<string | 
   async foregroundApp(name) { return A.foregroundApp(await requireSerial(name)); },
   async listCrashes(name, o) { return A.listCrashes(await requireSerial(name), o); },
   async getCrash(name, id) { return A.getCrash(await requireSerial(name), id); },
-  async startRecording(name, out, o) { await A.startRecording(await requireSerial(name), out, { ...o, emulator: true }); },
+  async startRecording(name, out, o) { return A.startRecording(await requireSerial(name), out, { ...o, emulator: true }); },
   async stopRecording(name) { return A.stopRecording(await requireSerial(name)); },
   async exportAppData(name, pkg, dir) { await A.exportAppData(await requireSerial(name), pkg, dir); },
   async importAppData(name, pkg, dir) { await A.importAppData(await requireSerial(name), pkg, dir); },

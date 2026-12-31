@@ -631,7 +631,7 @@ export function iosVideoFrameStream(udid: string, opts: { maxSize?: number; fps?
 
 // ── recording from the same stream (no re-encode) ────────────────────────────────────────────────────────────
 
-export interface HevcRecording { stop(): Promise<string> }
+export interface HevcRecording { stop(): Promise<string>; startedAt: number }
 
 /** Record the phone's own HEVC stream into `outPath` (.mp4), timed by its RTP clock. Resolves once the first key frame
  *  is being written; rejects (stream_busy, no video, no key frame within 8 s) so the caller can fall back. */
@@ -648,11 +648,12 @@ export async function startHevcRecording(udid: string, outPath: string, opts: { 
   const exited = new Promise<number | null>((res) => { h.on('exit', (code) => res(code)); h.on('error', () => res(-1)); });
   let cfg: HevcConfig | undefined;
   let gotKey!: () => void;
+  let startedAt = 0;
   const keyed = new Promise<void>((res) => { gotKey = res; });
   let ended: Error | undefined;
   const c: Consumer = {
     wantKey: true,
-    onRecord(r, config) { cfg = config ?? cfg; if (!h.stdin!.destroyed) h.stdin!.write(r.raw); gotKey(); },
+    onRecord(r, config) { cfg = config ?? cfg; if (!h.stdin!.destroyed) h.stdin!.write(r.raw); if (!startedAt) startedAt = Date.now(); gotKey(); },
     onEnd(err) { ended = err ?? new Error('the screen stream ended'); try { h.stdin!.end(); } catch { /* */ } },
   };
   let f: DeviceFeed | undefined;
@@ -667,6 +668,7 @@ export async function startHevcRecording(udid: string, outPath: string, opts: { 
   const limit = setTimeout(finish, opts.maxSeconds * 1000);
   limit.unref?.();
   return {
+    startedAt: startedAt || Date.now(),
     async stop() {
       clearTimeout(limit);
       finish();

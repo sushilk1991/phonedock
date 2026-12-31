@@ -589,8 +589,12 @@ r.post('/v1/devices/:id/recording/start', async (c) => {
   const path = join(stateDir('recordings'), `${fileSafe(d.name)}-${new Date().toISOString().replace(/[:.]/g, '-')}.mp4`);
   const rec = { deviceId: id, path, startedAt: new Date().toISOString(), maxSeconds, owner: c.owner } as import('./core.ts').RecordingState;
   recordings.set(id, rec); // reserve before the (possibly slow) backend call so a racing start gets 409
-  try { await start(nid, path, { maxSeconds }); } catch (e) { recordings.delete(id); throw e; }
-  rec.startedAt = new Date().toISOString();
+  let startedAt = new Date().toISOString();
+  try {
+    const captured = await start(nid, path, { maxSeconds });
+    if (typeof captured === 'string' && Number.isFinite(Date.parse(captured))) startedAt = new Date(Date.parse(captured)).toISOString();
+  } catch (e) { recordings.delete(id); throw e; }
+  rec.startedAt = startedAt;
   rec.timer = setTimeout(() => { void stopRecordingFor(id, `maxSeconds (${maxSeconds}s) reached`); }, maxSeconds * 1000);
   rec.timer.unref();
   emit('recording', { deviceId: id, active: true, path, startedAt: rec.startedAt, maxSeconds });

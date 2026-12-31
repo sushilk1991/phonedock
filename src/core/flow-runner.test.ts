@@ -4,7 +4,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sym
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { describeStep, parseFlow } from './flow.ts';
-import { junitXml, runFlow, runFlowFiles, screenNow, type FlowClient } from './flow-runner.ts';
+import { junitXml, runFlow, runFlowFiles, screenNow, type FlowClient, type VideoMarksFile } from './flow-runner.ts';
 import { formatRunMarkdown, sha256Hex, toRunSummary, validateRunRecord } from './run-store.ts';
 import type { ElementMatch, RunRecord } from './types.ts';
 
@@ -786,6 +786,30 @@ test('runner: an external recording start timestamp times marks against the MP4 
     assert.equal(sidecar.video.path, videoPath);
     assert.equal(sidecar.video.startedAt, new Date(startedAtMs).toISOString());
     assert.deepEqual(sidecar.marks, r.marks);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('runner: runFlowFiles accumulates marks in one sidecar when flows share an external videoPath', async () => {
+  const { c } = fakeApp(); const dir = tmp();
+  const videoPath = join(dir, 'suite.mp4');
+  const startedAtMs = Date.now() - 1000;
+  const startedAt = new Date(startedAtMs).toISOString();
+  try {
+    writeFileSync(join(dir, 'first.yaml'), 'name: First marks\nsteps:\n  - mark: One\n  - sleep: 20\n');
+    writeFileSync(join(dir, 'second.yaml'), 'name: Second marks\nsteps:\n  - mark: Two\n  - sleep: 20\n');
+    const suite = await runFlowFiles(c, [join(dir, 'first.yaml'), join(dir, 'second.yaml')], {
+      deviceId: 'd', artifactsDir: join(dir, 'artifacts'), settle: false,
+      recordingStartedAt: startedAt, videoPath,
+    });
+    assert.deepEqual([suite.passed, suite.failed, suite.skipped], [2, 0, 0]);
+    const sidecarPath = `${videoPath}.marks.json`;
+    const sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8')) as VideoMarksFile;
+    assert.equal(sidecar.video.path, videoPath);
+    assert.equal(sidecar.video.startedAt, startedAt);
+    assert.deepEqual(sidecar.flows?.map((f) => f.name), ['First marks', 'Second marks']);
+    assert.deepEqual(sidecar.marks.map((m) => [m.flowName, m.name]), [['First marks', 'One'], ['Second marks', 'Two']]);
+    assert.equal(sidecar.marks.length, 2);
+    assert.deepEqual(suite.flows.map((f) => f.video?.marksFile), [sidecarPath, sidecarPath]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

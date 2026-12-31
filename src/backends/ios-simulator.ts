@@ -974,7 +974,7 @@ interface SimRecording {
 }
 const simRecordings = new Map<string, SimRecording>();
 
-async function startSimRecording(udid: string, outPath: string, opts: { maxSeconds?: number } = {}): Promise<void> {
+async function startSimRecording(udid: string, outPath: string, opts: { maxSeconds?: number } = {}): Promise<string> {
   await requireBooted(udid);
   const prev = simRecordings.get(udid);
   if (prev && !prev.done) throw new PhoneDockError('A recording is already running on this device', 'busy', 409, ['Stop it first']);
@@ -985,6 +985,7 @@ async function startSimRecording(udid: string, outPath: string, opts: { maxSecon
   mkdirSync(dirname(outPath), { recursive: true });
   const tmp = mkdtempSync(join(tmpdir(), 'pd-simrec-'));
   const file = join(tmp, 'rec.mp4');
+  const captureStartedAt = Date.now();
   const child = spawn('xcrun', ['simctl', 'io', udid, 'recordVideo', '--codec=h264', ...captureDisplayArgs(udid), '--force', file], { env: toolEnv(), cwd: tmp, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = ''; const grab = (d: Buffer) => { if (out.length < 8000) out += d.toString(); };
   child.stdout!.on('data', grab); child.stderr!.on('data', grab);
@@ -1002,6 +1003,7 @@ async function startSimRecording(udid: string, outPath: string, opts: { maxSecon
   rec.timer = setTimeout(() => { void finalizeSimRecording(rec).catch(() => undefined); }, maxSeconds * 1000);
   rec.timer.unref?.();
   simRecordings.set(udid, rec);
+  return new Date(captureStartedAt).toISOString();
 }
 
 function finalizeSimRecording(rec: SimRecording): Promise<string> {
@@ -1610,7 +1612,7 @@ export const backend: Backend = {
   async foregroundApp(udid) { return foregroundAppOf(udid); },
   async listCrashes(udid, opts) { return listSimCrashes(udid, opts); },
   async getCrash(udid, id) { return getSimCrash(udid, id); },
-  async startRecording(udid, outPath, opts) { await startSimRecording(udid, outPath, opts); },
+  async startRecording(udid, outPath, opts) { return startSimRecording(udid, outPath, opts); },
   async stopRecording(udid) { return stopSimRecording(udid); },
   async exportAppData(udid, appId, outDir) { await exportSimAppData(udid, appId, outDir); },
   async importAppData(udid, appId, fromDir) { await importSimAppData(udid, appId, fromDir); },

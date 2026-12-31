@@ -723,8 +723,9 @@ export interface Backend {
   /** Newest first. `since` = ISO time filter. */
   listCrashes?(nativeId: string, opts?: { since?: string; appId?: string; limit?: number }): Promise<CrashReport[]>;
   getCrash?(nativeId: string, crashId: string): Promise<string>;               // full report text
-  /** Start recording the screen to `outPath` (.mp4). One recording per device. */
-  startRecording?(nativeId: string, outPath: string, opts?: { maxSeconds?: number }): Promise<void>;
+  /** Start recording the screen to `outPath` (.mp4). One recording per device.
+   *  Resolves with the capture start time (ISO 8601) when known, so marks line up with the video. */
+  startRecording?(nativeId: string, outPath: string, opts?: { maxSeconds?: number }): Promise<string | void>;
   /** Stop and finalize; resolves with the file path once the mp4 is complete and playable. */
   stopRecording?(nativeId: string): Promise<string>;
   /** Copy one app's data container to `outDir` (a directory) / restore it from there. App is stopped first. */
